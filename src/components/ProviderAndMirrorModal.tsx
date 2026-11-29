@@ -62,8 +62,15 @@ export const ProviderAndMirrorModal: React.FC<ProviderAndMirrorModalProps> = ({
       setCustomInput(currentDomain);
       setFeedbackMsg(null);
       fetchMirrors();
+      const timer = window.setTimeout(() => {
+        const target =
+          document.getElementById(`provider-card-${activeProvider}`) ||
+          document.getElementById('provider-modal-done');
+        target?.focus();
+      }, 60);
+      return () => window.clearTimeout(timer);
     }
-  }, [isOpen, currentDomain]);
+  }, [isOpen, currentDomain, activeProvider]);
 
   if (!isOpen) return null;
 
@@ -97,7 +104,7 @@ export const ProviderAndMirrorModal: React.FC<ProviderAndMirrorModalProps> = ({
     playSelectSound();
     setFeedbackMsg(null);
     try {
-      const res = await fetch('/api/hdhub/set-domain', {
+      const res = await fetch(`/api/hdhub/set-domain?domain=${encodeURIComponent(domain)}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ domain }),
@@ -125,7 +132,10 @@ export const ProviderAndMirrorModal: React.FC<ProviderAndMirrorModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-md flex items-center justify-center p-4 lg:p-8 select-none">
+    <div
+      data-tv-modal="true"
+      className="fixed inset-0 z-50 bg-black/80 backdrop-blur-md flex items-center justify-center p-4 lg:p-8 select-none"
+    >
       <div className="bg-slate-900 border border-slate-800 rounded-3xl max-w-2xl w-full p-6 shadow-2xl space-y-6 max-h-[90vh] overflow-y-auto">
         {/* Modal Header */}
         <div className="flex items-center justify-between border-b border-slate-800 pb-4">
@@ -144,11 +154,14 @@ export const ProviderAndMirrorModal: React.FC<ProviderAndMirrorModalProps> = ({
           </div>
 
           <button
+            id="provider-modal-close"
+            data-tv-focusable="true"
             onClick={() => {
               playSelectSound();
               onClose();
             }}
-            className="p-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white transition"
+            onFocus={playFocusSound}
+            className="p-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white transition tv-btn-focus"
           >
             <X className="w-5 h-5" />
           </button>
@@ -164,12 +177,14 @@ export const ProviderAndMirrorModal: React.FC<ProviderAndMirrorModalProps> = ({
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
             {/* Provider 1: HDHub4u */}
             <button
+              id="provider-card-hdhub4u"
+              data-tv-focusable="true"
               onClick={() => {
                 playSelectSound();
                 onSelectProvider('hdhub4u');
               }}
               onFocus={playFocusSound}
-              className={`p-3.5 rounded-2xl border text-left transition flex flex-col justify-between ${
+              className={`p-3.5 rounded-2xl border text-left transition flex flex-col justify-between tv-btn-focus ${
                 activeProvider === 'hdhub4u'
                   ? 'bg-indigo-600/20 border-indigo-500 text-white shadow-lg shadow-indigo-600/20'
                   : 'bg-slate-950/60 border-slate-800 text-slate-300 hover:border-slate-700'
@@ -191,12 +206,14 @@ export const ProviderAndMirrorModal: React.FC<ProviderAndMirrorModalProps> = ({
 
             {/* Provider 2: BollyStream OTT */}
             <button
+              id="provider-card-bollystream"
+              data-tv-focusable="true"
               onClick={() => {
                 playSelectSound();
                 onSelectProvider('bollystream');
               }}
               onFocus={playFocusSound}
-              className={`p-3.5 rounded-2xl border text-left transition flex flex-col justify-between ${
+              className={`p-3.5 rounded-2xl border text-left transition flex flex-col justify-between tv-btn-focus ${
                 activeProvider === 'bollystream'
                   ? 'bg-indigo-600/20 border-indigo-500 text-white shadow-lg shadow-indigo-600/20'
                   : 'bg-slate-950/60 border-slate-800 text-slate-300 hover:border-slate-700'
@@ -218,12 +235,14 @@ export const ProviderAndMirrorModal: React.FC<ProviderAndMirrorModalProps> = ({
 
             {/* Provider 3: VegaMovies Vault (Backup) */}
             <button
+              id="provider-card-vegamovies"
+              data-tv-focusable="true"
               onClick={() => {
                 playSelectSound();
                 onSelectProvider('vegamovies');
               }}
               onFocus={playFocusSound}
-              className={`p-3.5 rounded-2xl border text-left transition flex flex-col justify-between ${
+              className={`p-3.5 rounded-2xl border text-left transition flex flex-col justify-between tv-btn-focus ${
                 activeProvider === 'vegamovies'
                   ? 'bg-indigo-600/20 border-indigo-500 text-white shadow-lg shadow-indigo-600/20'
                   : 'bg-slate-950/60 border-slate-800 text-slate-300 hover:border-slate-700'
@@ -245,12 +264,14 @@ export const ProviderAndMirrorModal: React.FC<ProviderAndMirrorModalProps> = ({
 
             {/* Provider 4: Golden Classics */}
             <button
+              id="provider-card-archive"
+              data-tv-focusable="true"
               onClick={() => {
                 playSelectSound();
                 onSelectProvider('archive');
               }}
               onFocus={playFocusSound}
-              className={`p-3.5 rounded-2xl border text-left transition flex flex-col justify-between ${
+              className={`p-3.5 rounded-2xl border text-left transition flex flex-col justify-between tv-btn-focus ${
                 activeProvider === 'archive'
                   ? 'bg-indigo-600/20 border-indigo-500 text-white shadow-lg shadow-indigo-600/20'
                   : 'bg-slate-950/60 border-slate-800 text-slate-300 hover:border-slate-700'
@@ -287,9 +308,12 @@ export const ProviderAndMirrorModal: React.FC<ProviderAndMirrorModalProps> = ({
 
             <div className="flex items-center gap-2">
               <button
+                id="provider-btn-ping"
+                data-tv-focusable="true"
                 onClick={fetchMirrors}
                 disabled={isLoadingMirrors}
-                className="p-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs flex items-center gap-1 transition"
+                onFocus={playFocusSound}
+                className="p-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs flex items-center gap-1 transition tv-btn-focus"
                 title="Refresh ping"
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${isLoadingMirrors ? 'animate-spin' : ''}`} />
@@ -297,9 +321,12 @@ export const ProviderAndMirrorModal: React.FC<ProviderAndMirrorModalProps> = ({
               </button>
 
               <button
+                id="provider-btn-autodetect"
+                data-tv-focusable="true"
                 onClick={handleAutoDetect}
                 disabled={isAutoDetecting}
-                className="px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-semibold text-xs flex items-center gap-1.5 shadow-md transition"
+                onFocus={playFocusSound}
+                className="px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-semibold text-xs flex items-center gap-1.5 shadow-md transition tv-btn-focus"
               >
                 <Zap className={`w-3.5 h-3.5 text-amber-300 ${isAutoDetecting ? 'animate-bounce' : ''}`} />
                 <span>{isAutoDetecting ? 'Detecting Fastest...' : 'Auto-Detect Fastest'}</span>
@@ -315,13 +342,17 @@ export const ProviderAndMirrorModal: React.FC<ProviderAndMirrorModalProps> = ({
 
           {/* Mirror Table / List */}
           <div className="space-y-2 max-h-48 overflow-y-auto pr-1">
-            {mirrors.map((m) => {
+            {mirrors.map((m, idx) => {
               const isSelected = m.domain === currentDomain;
               return (
-                <div
+                <button
                   key={m.domain}
+                  id={`provider-mirror-${idx}`}
+                  data-tv-focusable="true"
+                  type="button"
                   onClick={() => handleSelectMirror(m.domain)}
-                  className={`p-2.5 rounded-xl border flex items-center justify-between cursor-pointer transition ${
+                  onFocus={playFocusSound}
+                  className={`w-full p-2.5 rounded-xl border flex items-center justify-between cursor-pointer transition tv-btn-focus text-left ${
                     isSelected
                       ? 'bg-slate-800/90 border-amber-500/80 text-white'
                       : 'bg-slate-900/60 border-slate-800/70 hover:border-slate-700 text-slate-300'
@@ -355,17 +386,11 @@ export const ProviderAndMirrorModal: React.FC<ProviderAndMirrorModalProps> = ({
                         {m.latencyMs} ms
                       </span>
                     )}
-                    <button
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        handleSelectMirror(m.domain);
-                      }}
-                      className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-medium"
-                    >
-                      Use
-                    </button>
+                    <span className="px-2.5 py-1 rounded-lg bg-slate-800 text-slate-200 text-[11px] font-medium">
+                      {isSelected ? 'Selected' : 'Use'}
+                    </span>
                   </div>
-                </div>
+                </button>
               );
             })}
           </div>
@@ -373,15 +398,20 @@ export const ProviderAndMirrorModal: React.FC<ProviderAndMirrorModalProps> = ({
           {/* Custom Mirror URL Input Form */}
           <form onSubmit={handleSaveCustom} className="pt-2 flex gap-2">
             <input
+              id="provider-custom-input"
+              data-tv-focusable="true"
               type="url"
               value={customInput}
               onChange={(e) => setCustomInput(e.target.value)}
-              placeholder="https://hdhub4u.deal or https://new11.hdhub4u.cl"
-              className="flex-1 bg-slate-900 border border-slate-800 focus:border-indigo-500 rounded-xl px-3 py-2 text-xs text-white outline-none font-mono"
+              placeholder="https://new17.hdhub4u.cl or https://hdhub4u.deal"
+              className="flex-1 bg-slate-900 border border-slate-800 focus:border-indigo-500 rounded-xl px-3 py-2 text-xs text-white outline-none font-mono tv-btn-focus"
             />
             <button
+              id="provider-btn-save-custom"
+              data-tv-focusable="true"
               type="submit"
-              className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-white text-xs font-semibold"
+              onFocus={playFocusSound}
+              className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-white text-xs font-semibold tv-btn-focus"
             >
               Save Custom Mirror
             </button>
@@ -425,11 +455,14 @@ export const ProviderAndMirrorModal: React.FC<ProviderAndMirrorModalProps> = ({
         {/* Modal Footer */}
         <div className="flex justify-end pt-2">
           <button
+            id="provider-modal-done"
+            data-tv-focusable="true"
             onClick={() => {
               playSelectSound();
               onClose();
             }}
-            className="px-6 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold transition shadow-lg shadow-indigo-600/30"
+            onFocus={playFocusSound}
+            className="px-6 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold transition shadow-lg shadow-indigo-600/30 tv-btn-focus"
           >
             Done & Apply
           </button>

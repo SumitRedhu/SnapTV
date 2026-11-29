@@ -50,6 +50,7 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var prefs: SharedPreferences
     private lateinit var assetLoader: WebViewAssetLoader
+    private lateinit var nativeApiEngine: NativeApiEngine
 
     companion object {
         private const val PREFS_NAME = "snaptv_settings"
@@ -106,6 +107,7 @@ class MainActivity : AppCompatActivity() {
         setContentView(R.layout.activity_main)
 
         prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        nativeApiEngine = NativeApiEngine(prefs, LOCAL_ORIGIN, ::isSafePublicHttpUrl)
         assetLoader = WebViewAssetLoader.Builder()
             .addPathHandler("/", createBundledWebPathHandler())
             .build()
@@ -501,17 +503,7 @@ class MainActivity : AppCompatActivity() {
                         return handleNativeHlsProxy(request)
                     }
                     if (path.startsWith("/api/")) {
-                        return WebResourceResponse(
-                            "application/json",
-                            "UTF-8",
-                            503,
-                            "Service Unavailable",
-                            mapOf("Access-Control-Allow-Origin" to LOCAL_ORIGIN),
-                            ByteArrayInputStream(
-                                """{"error":"Standalone offline mode: configure a SnapTV server URL in Settings (long-press BACK or press MENU) for catalog APIs."}"""
-                                    .toByteArray(StandardCharsets.UTF_8)
-                            )
-                        )
+                        return nativeApiEngine.handleRequest(request)
                     }
                     val assetResponse = assetLoader.shouldInterceptRequest(uri)
                     if (assetResponse != null) {
@@ -663,10 +655,18 @@ class MainActivity : AppCompatActivity() {
                 return true
             }
 
-            if (webView.canGoBack()) {
-                webView.goBack()
-                return true
+            webView.evaluateJavascript(
+                "(function(){ return (typeof window.__snaptvHandleBack === 'function') ? Boolean(window.__snaptvHandleBack()) : false; })()"
+            ) { result ->
+                if (result != "true") {
+                    if (webView.canGoBack()) {
+                        webView.goBack()
+                    } else {
+                        finish()
+                    }
+                }
             }
+            return true
         }
 
         return super.onKeyDown(keyCode, event)

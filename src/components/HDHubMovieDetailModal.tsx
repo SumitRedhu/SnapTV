@@ -151,6 +151,19 @@ export const HDHubMovieDetailModal: React.FC<HDHubMovieDetailModalProps> = ({
     };
   }, [movie.url, movie.id, retryCount]);
 
+  // Auto-focus primary action inside modal when opened or finished loading
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      const target =
+        document.getElementById('modal-btn-resume') ||
+        document.getElementById('modal-btn-play-primary') ||
+        document.getElementById('modal-btn-retry') ||
+        document.getElementById('modal-btn-close');
+      target?.focus();
+    }, 60);
+    return () => window.clearTimeout(timer);
+  }, [loading, error]);
+
   const formatTime = (secs: number) => {
     if (!secs || isNaN(secs)) return '0:00';
     const m = Math.floor(secs / 60);
@@ -270,7 +283,10 @@ export const HDHubMovieDetailModal: React.FC<HDHubMovieDetailModalProps> = ({
     : (details?.streamOptions || []);
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/85 backdrop-blur-md flex items-center justify-center p-4 lg:p-8 select-none animate-in fade-in duration-200">
+    <div
+      data-tv-modal="true"
+      className="fixed inset-0 z-50 bg-black/85 backdrop-blur-md flex items-center justify-center p-4 lg:p-8 select-none animate-in fade-in duration-200"
+    >
       <div className="bg-[#0f141f] border border-slate-800 rounded-3xl max-w-4xl w-full max-h-[90vh] overflow-y-auto no-scrollbar shadow-2xl relative flex flex-col">
         {/* Close Button (Escape / Back) */}
         <button
@@ -616,8 +632,11 @@ export const HDHubMovieDetailModal: React.FC<HDHubMovieDetailModalProps> = ({
 
               <div className="flex items-center gap-3">
                 <button
+                  id="modal-btn-copy-link"
+                  data-tv-focusable="true"
                   onClick={handleCopyLink}
-                  className="flex items-center gap-1.5 text-indigo-400 hover:text-indigo-300"
+                  onFocus={playFocusSound}
+                  className="flex items-center gap-1.5 text-indigo-400 hover:text-indigo-300 px-2 py-1 rounded-lg tv-btn-focus"
                 >
                   {copied ? <Check className="w-3.5 h-3.5" /> : <ExternalLink className="w-3.5 h-3.5" />}
                   <span>{copied ? 'Link Copied' : 'Copy Server Link'}</span>

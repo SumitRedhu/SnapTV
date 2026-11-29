@@ -56,10 +56,11 @@ export const WebExtractorView: React.FC<WebExtractorViewProps> = ({
     setHasAddedToWatchlist(false);
 
     try {
-      const res = await fetch('/api/extract', {
+      const cleanTarget = urlToUse.trim();
+      const res = await fetch(`/api/extract?url=${encodeURIComponent(cleanTarget)}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ url: urlToUse.trim() }),
+        body: JSON.stringify({ url: cleanTarget }),
       });
 
       const json = await res.json();

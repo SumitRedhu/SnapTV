@@ -1430,10 +1430,10 @@ app.get('/api/hdhub/mirrors', scrapeRateLimiter, async (_req: Request, res: Resp
 
 app.post('/api/hdhub/set-domain', scrapeRateLimiter, async (req: Request, res: Response) => {
   try {
-    const { domain } = req.body;
+    const domain = String(req.body?.domain || req.query?.domain || '');
     const validatedOrigin = await validateAllowedMirrorDomain(domain, 'hdhub');
     const active = setActiveHDHubMirror(validatedOrigin);
-    res.json({ success: true, activeMirror: active });
+    res.json({ success: true, activeMirror: active, domain: active });
   } catch (err: any) {
     const status = err instanceof UnsafeUrlError ? err.statusCode : 400;
     res.status(status).json({ success: false, error: err.message || 'Invalid mirror domain' });
@@ -1940,7 +1940,7 @@ app.all('/api/proxy/hls', hlsProxyRateLimiter, async (req: Request, res: Respons
 // Web Stream Extractor API
 app.post('/api/extract', scrapeRateLimiter, async (req: Request, res: Response) => {
   try {
-    const { url } = req.body;
+    const url = req.body?.url || req.query?.url;
     if (!url || typeof url !== 'string') {
       res.status(400).json({ success: false, error: 'URL parameter is required' });
       return;

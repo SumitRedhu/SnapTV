@@ -465,8 +465,11 @@ export const IPTVGuideView: React.FC<IPTVGuideViewProps> = ({ onPlayChannel }) =
         <div className="p-6 rounded-2xl bg-red-950/20 border border-red-800/40 text-center max-w-md mx-auto space-y-3">
           <p className="text-xs text-red-300">{error}</p>
           <button
+            id="iptv-btn-retry-err"
+            data-tv-focusable="true"
             onClick={() => loadChannels(activeRegion, activeGenre, verifiedOnly)}
-            className="px-3.5 py-1.5 rounded-xl bg-red-900/60 hover:bg-red-800 text-white text-xs font-semibold"
+            onFocus={playFocusSound}
+            className="px-3.5 py-1.5 rounded-xl bg-red-900/60 hover:bg-red-800 text-white text-xs font-semibold tv-btn-focus"
           >
             Retry Connection
           </button>
@@ -481,13 +484,16 @@ export const IPTVGuideView: React.FC<IPTVGuideViewProps> = ({ onPlayChannel }) =
             Try switching to Hindi Sports (DD Sports HD) or All Selected Sports for more live feeds.
           </p>
           <button
+            id="iptv-btn-reset-empty"
+            data-tv-focusable="true"
             onClick={() => {
               setActiveRegion('all-selected');
               setActiveGenre('all');
               setVerifiedOnly(true);
               setSearchQuery('');
             }}
-            className="px-3.5 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold"
+            onFocus={playFocusSound}
+            className="px-3.5 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold tv-btn-focus"
           >
             Reset Filters to Default
           </button>
@@ -504,6 +510,7 @@ export const IPTVGuideView: React.FC<IPTVGuideViewProps> = ({ onPlayChannel }) =
                 key={channel.id}
                 id={`iptv-card-${idx}`}
                 data-tv-focusable="true"
+                tabIndex={0}
                 onClick={() => handleChannelSelect(channel)}
                 onFocus={playFocusSound}
                 className="tv-perf-contain group relative rounded-xl bg-[#0e121b] border border-slate-800/80 hover:border-indigo-500 transition-transform duration-150 cursor-pointer flex flex-col justify-between overflow-hidden tv-card-focus p-3"

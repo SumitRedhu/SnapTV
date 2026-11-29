@@ -180,10 +180,12 @@ export default function App() {
   const [phoneToken, setPhoneToken] = useState<string | null>(null);
   const [isPhoneModalOpen, setIsPhoneModalOpen] = useState(false);
   const [isVirtualRemoteOpen, setIsVirtualRemoteOpen] = useState(false);
+  const [activeProvider, setActiveProvider] = useState<ContentProviderId>('hdhub4u');
+  const [isProviderModalOpen, setIsProviderModalOpen] = useState(false);
 
-  // TV Navigation integration
+  // TV Navigation integration (stays enabled inside modals via data-tv-modal focus trap)
   const { moveFocus, setFocusedId } = useTVNavigation({
-    enabled: !activeStream && !isCompanionMode && !selectedMovie,
+    enabled: !activeStream && !isCompanionMode,
     onBack: () => {
       if (selectedMovie) {
         setSelectedMovie(null);
@@ -196,6 +198,37 @@ export default function App() {
       }
     },
   });
+
+  // Expose native Android TV remote BACK key bridge so BACK closes modals/player/tabs before exiting app
+  useEffect(() => {
+    const win = window as unknown as { __snaptvHandleBack?: () => boolean };
+    win.__snaptvHandleBack = () => {
+      if (activeStream) {
+        setActiveStream(null);
+        return true;
+      }
+      if (selectedMovie) {
+        setSelectedMovie(null);
+        return true;
+      }
+      if (isProviderModalOpen) {
+        setIsProviderModalOpen(false);
+        return true;
+      }
+      if (isPhoneModalOpen) {
+        setIsPhoneModalOpen(false);
+        return true;
+      }
+      if (activeTab !== 'livetv') {
+        setActiveTab('livetv');
+        return true;
+      }
+      return false;
+    };
+    return () => {
+      delete win.__snaptvHandleBack;
+    };
+  }, [activeStream, selectedMovie, isProviderModalOpen, isPhoneModalOpen, activeTab]);
 
   // Load Custom Domain, Watchlist & Recent History (migrates legacy caststream_* keys)
   useEffect(() => {
@@ -211,9 +244,6 @@ export default function App() {
     setWatchlist(readStorageJSON<StreamItem[]>(STORAGE_KEYS.WATCHLIST, []));
     loadRecentWatched();
   }, [loadRecentWatched]);
-
-  const [activeProvider, setActiveProvider] = useState<ContentProviderId>('hdhub4u');
-  const [isProviderModalOpen, setIsProviderModalOpen] = useState(false);
 
   // Fetch Catalogs from HDHub4u or Alternate Integrators
   const loadCatalogs = useCallback(async (domainToUse = hdhubDomain, provider = activeProvider) => {
@@ -618,10 +648,13 @@ export default function App() {
           </div>
 
           <button
+            id="header-btn-providers"
+            data-tv-focusable="true"
             onClick={() => {
               playSelectSound();
               setIsProviderModalOpen(true);
             }}
+            onFocus={playFocusSound}
             className="text-slate-300 hover:text-white flex items-center gap-1.5 bg-slate-900 hover:bg-slate-800 border border-slate-800 hover:border-slate-700 px-3 py-1.5 rounded-xl transition text-xs font-medium tv-btn-focus"
           >
             <Settings className="w-3.5 h-3.5 text-amber-400" />
@@ -1496,6 +1529,7 @@ export default function App() {
                           key={item.id}
                           id={`recent-full-card-${idx}`}
                           data-tv-focusable="true"
+                          tabIndex={0}
                           onClick={() => handleResumeRecent(item)}
                           onFocus={playFocusSound}
                           className="tv-perf-contain group relative rounded-xl bg-[#0e121b] border border-slate-800 hover:border-amber-500 transition-all cursor-pointer flex flex-col overflow-hidden tv-card-focus"
@@ -1624,6 +1658,7 @@ export default function App() {
                         key={`${item.id}-${idx}`}
                         id={`watchlist-card-${idx}`}
                         data-tv-focusable="true"
+                        tabIndex={0}
                         onClick={() => setActiveStream(item)}
                         onFocus={playFocusSound}
                         className="tv-perf-contain p-2.5 bg-[#0e121b] border border-slate-800 rounded-xl cursor-pointer hover:border-indigo-500 transition tv-card-focus"
