@@ -395,7 +395,7 @@ class MainActivity : AppCompatActivity() {
                 view: WebView?,
                 request: WebResourceRequest?
             ): WebResourceResponse? {
-                if (request == null) return super.shouldInterceptRequest(view, null)
+                if (request == null) return null
                 val uri = request.url
 
                 // 1. Serve bundled web assets from https://appassets.androidplatform.net/assets/...
