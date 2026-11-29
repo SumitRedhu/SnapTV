@@ -12,6 +12,7 @@ export default defineConfig(() => {
       },
     },
     build: {
+      target: ['es2020', 'chrome87'],
       chunkSizeWarningLimit: 650,
       rollupOptions: {
         output: {

@@ -5,9 +5,11 @@ import android.app.UiModeManager
 import android.content.Context
 import android.content.SharedPreferences
 import android.content.pm.ActivityInfo
+import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Bitmap
+import android.graphics.Color
 import android.net.Uri
 import android.os.Bundle
 import android.view.KeyEvent
@@ -53,7 +55,7 @@ class MainActivity : AppCompatActivity() {
         private const val PREFS_NAME = "snaptv_settings"
         private const val KEY_SERVER_URL = "saved_server_url"
         private const val LOCAL_ORIGIN = "https://appassets.androidplatform.net"
-        private const val LOCAL_ASSET_URL = "$LOCAL_ORIGIN/assets/web/index.html"
+        private const val LOCAL_ASSET_URL = "$LOCAL_ORIGIN/index.html"
         private const val MAX_REDIRECTS = 5
         private const val MAX_PLAYLIST_BYTES = 2 * 1024 * 1024
 
@@ -105,7 +107,7 @@ class MainActivity : AppCompatActivity() {
 
         prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         assetLoader = WebViewAssetLoader.Builder()
-            .addPathHandler("/assets/", WebViewAssetLoader.AssetsPathHandler(this))
+            .addPathHandler("/", createBundledWebPathHandler())
             .build()
 
         webView = findViewById(R.id.webView)
@@ -126,6 +128,7 @@ class MainActivity : AppCompatActivity() {
         currentTargetUrl = if (
             !savedUrl.isNullOrBlank() &&
             !savedUrl.startsWith("file://") &&
+            !savedUrl.contains("appassets.androidplatform.net") &&
             !savedUrl.contains("ais-pre-") &&
             !savedUrl.contains("ais-dev-") &&
             (savedUrl.startsWith("https://") || savedUrl.startsWith("http://"))
@@ -135,6 +138,93 @@ class MainActivity : AppCompatActivity() {
             LOCAL_ASSET_URL
         }
         loadServerUrl(currentTargetUrl)
+    }
+
+    private fun guessMimeType(path: String): String {
+        val lower = path.lowercase()
+        return when {
+            lower.endsWith(".html") || lower.endsWith(".htm") -> "text/html"
+            lower.endsWith(".js") || lower.endsWith(".mjs") -> "text/javascript"
+            lower.endsWith(".css") -> "text/css"
+            lower.endsWith(".json") -> "application/json"
+            lower.endsWith(".webmanifest") -> "application/manifest+json"
+            lower.endsWith(".svg") -> "image/svg+xml"
+            lower.endsWith(".png") -> "image/png"
+            lower.endsWith(".jpg") || lower.endsWith(".jpeg") -> "image/jpeg"
+            lower.endsWith(".webp") -> "image/webp"
+            lower.endsWith(".gif") -> "image/gif"
+            lower.endsWith(".ico") -> "image/x-icon"
+            lower.endsWith(".woff2") -> "font/woff2"
+            lower.endsWith(".woff") -> "font/woff"
+            lower.endsWith(".ttf") -> "font/ttf"
+            lower.endsWith(".wasm") -> "application/wasm"
+            else -> "application/octet-stream"
+        }
+    }
+
+    private fun createBundledWebPathHandler(): WebViewAssetLoader.PathHandler {
+        return WebViewAssetLoader.PathHandler { rawPath ->
+            try {
+                var cleanPath = rawPath.trimStart('/')
+                if (cleanPath.startsWith("assets/web/")) {
+                    cleanPath = cleanPath.removePrefix("assets/web/")
+                }
+                if (cleanPath.isEmpty()) {
+                    cleanPath = "index.html"
+                }
+                if (cleanPath.contains("..")) {
+                    return@PathHandler WebResourceResponse(
+                        "text/plain",
+                        "UTF-8",
+                        403,
+                        "Forbidden",
+                        mapOf("Access-Control-Allow-Origin" to LOCAL_ORIGIN),
+                        ByteArrayInputStream(ByteArray(0))
+                    )
+                }
+
+                val inputStream = try {
+                    assets.open("web/$cleanPath")
+                } catch (_: Exception) {
+                    if (!cleanPath.contains('.')) {
+                        cleanPath = "index.html"
+                        assets.open("web/index.html")
+                    } else {
+                        return@PathHandler WebResourceResponse(
+                            "text/plain",
+                            "UTF-8",
+                            404,
+                            "Not Found",
+                            mapOf("Access-Control-Allow-Origin" to LOCAL_ORIGIN),
+                            ByteArrayInputStream("Asset not found".toByteArray(StandardCharsets.UTF_8))
+                        )
+                    }
+                }
+
+                val mimeType = guessMimeType(cleanPath)
+                val encoding = if (
+                    mimeType.startsWith("text/") ||
+                    mimeType == "application/json" ||
+                    mimeType == "application/manifest+json" ||
+                    mimeType == "image/svg+xml"
+                ) "UTF-8" else null
+
+                val headers = mapOf(
+                    "Access-Control-Allow-Origin" to LOCAL_ORIGIN,
+                    "Cache-Control" to "no-cache"
+                )
+                WebResourceResponse(mimeType, encoding, 200, "OK", headers, inputStream)
+            } catch (e: Exception) {
+                WebResourceResponse(
+                    "text/plain",
+                    "UTF-8",
+                    500,
+                    "Internal Server Error",
+                    mapOf("Access-Control-Allow-Origin" to LOCAL_ORIGIN),
+                    ByteArrayInputStream((e.message ?: "Failed to load asset").toByteArray(StandardCharsets.UTF_8))
+                )
+            }
+        }
     }
 
     private fun isPrivateOrReservedAddress(address: InetAddress): Boolean {
@@ -373,11 +463,17 @@ class MainActivity : AppCompatActivity() {
         settings.mediaPlaybackRequiresUserGesture = false
         settings.javaScriptCanOpenWindowsAutomatically = false
         settings.setSupportMultipleWindows(false)
+        settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
 
+        webView.setBackgroundColor(Color.parseColor("#0B0E14"))
         webView.setLayerType(View.LAYER_TYPE_HARDWARE, null)
 
+        if ((applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+            WebView.setWebContentsDebuggingEnabled(true)
+        }
+
         val defaultUserAgent = settings.userAgentString
-        val deviceTag = if (isTvDevice) "SnapTV/1.0 (Android TV; Leanback)" else "SnapTV/1.0 (Android Mobile)"
+        val deviceTag = if (isTvDevice) "SnapTV/1.1 (Android TV; Leanback)" else "SnapTV/1.1 (Android Mobile)"
         settings.userAgentString = "$defaultUserAgent $deviceTag"
 
         webView.webViewClient = object : WebViewClient() {
@@ -398,11 +494,24 @@ class MainActivity : AppCompatActivity() {
                 if (request == null) return null
                 val uri = request.url
 
-                // 1. Serve bundled web assets from https://appassets.androidplatform.net/assets/...
+                // 1. Serve bundled web assets & native stream proxy from https://appassets.androidplatform.net/...
                 if (uri.host == "appassets.androidplatform.net") {
                     val path = uri.path ?: ""
                     if (path.startsWith("/api/proxy")) {
                         return handleNativeHlsProxy(request)
+                    }
+                    if (path.startsWith("/api/")) {
+                        return WebResourceResponse(
+                            "application/json",
+                            "UTF-8",
+                            503,
+                            "Service Unavailable",
+                            mapOf("Access-Control-Allow-Origin" to LOCAL_ORIGIN),
+                            ByteArrayInputStream(
+                                """{"error":"Standalone offline mode: configure a SnapTV server URL in Settings (long-press BACK or press MENU) for catalog APIs."}"""
+                                    .toByteArray(StandardCharsets.UTF_8)
+                            )
+                        )
                     }
                     val assetResponse = assetLoader.shouldInterceptRequest(uri)
                     if (assetResponse != null) {
