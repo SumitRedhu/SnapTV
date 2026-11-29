@@ -28,129 +28,8 @@ import {
   Compass
 } from 'lucide-react';
 import { playFocusSound, playSelectSound } from '../utils/sound';
-
-const VERIFIED_QUICK_CHANNELS: IPTVChannel[] = [
-  {
-    id: 'iptv-dd-sports',
-    name: 'DD Sports HD',
-    group: 'Sports',
-    resolution: '1080P',
-    language: 'Hindi',
-    region: 'hindi',
-    logo: 'https://dtil.tmsimg.com/assets/s158255_ld_h15_aa.png?lock=720x540',
-    streamUrl: 'https://d3qs3d2rkhfqrt.cloudfront.net/out/v1/b17adfe543354fdd8d189b110617cddd/index.m3u8',
-    isWorking: true,
-    latencyMs: 35,
-  },
-  {
-    id: 'iptv-kabaddi-24x7',
-    name: 'Kabaddi 24x7',
-    group: 'Sports',
-    resolution: '720P',
-    language: 'Haryanvi',
-    region: 'haryanvi',
-    logo: 'https://papaji.freetvindia.com/media/kabaddi_24x7.png',
-    streamUrl: 'https://samitaorigin.tangotv.in/KABADDI24X7/SAMITAORIGIN/index.m3u8',
-    isWorking: true,
-    latencyMs: 40,
-  },
-  {
-    id: 'iptv-9xjalwa-hd',
-    name: '9X Jalwa HD',
-    group: 'Music',
-    resolution: '1080P',
-    language: 'Hindi',
-    region: 'hindi',
-    logo: 'https://xstreamcp-assets-msp.streamready.in/assets/LIVETV/LIVECHANNEL/LIVETV_LIVETVCHANNEL_9X_JALWA/images/LOGO_HD/image.png',
-    streamUrl: 'https://wiselp.wiseplayout.com/9X_Jalwa/master.m3u8',
-    isWorking: true,
-    latencyMs: 38,
-  },
-  {
-    id: 'iptv-aajtak-hd',
-    name: 'Aaj Tak HD',
-    group: 'News',
-    resolution: '1080P',
-    language: 'Hindi',
-    region: 'hindi',
-    logo: 'https://xstreamcp-assets-msp.streamready.in/assets/LIVETV/LIVECHANNEL/LIVETV_LIVETVCHANNEL_AAJ_TAK/images/LOGO_HD/image.png',
-    streamUrl: 'https://feeds.intoday.in/aajtak/api/aajtakhd/master.m3u8',
-    isWorking: true,
-    latencyMs: 42,
-  },
-  {
-    id: 'iptv-zee-delhi-ncr-haryana',
-    name: 'Zee Delhi NCR Haryana',
-    group: 'News',
-    resolution: '720P',
-    language: 'Haryanvi',
-    region: 'haryanvi',
-    logo: 'https://dtil.tmsimg.com/assets/GNLZZGG0023166M.png?lock=720x540',
-    streamUrl: 'https://vg-zeefta.akamaized.net/ptnr-yupptv/title-zeedelhincr/v1/master/611d79b11b77e2f571934fd80ca1413453772ac7/cc483a15-1b39-4642-872d-5d08d362ed01/main.m3u8',
-    isWorking: true,
-    latencyMs: 48,
-  },
-  {
-    id: 'iptv-total-tv-haryana',
-    name: 'Total TV Haryana',
-    group: 'News',
-    resolution: '576P',
-    language: 'Haryanvi',
-    region: 'haryanvi',
-    logo: 'https://xstreamcp-assets-msp.streamready.in/assets/LIVETV/LIVECHANNEL/LIVETV_LIVETVCHANNEL_TOTAL_TV/images/LOGO_HD/image.png',
-    streamUrl: 'https://mumt04.tangotv.in/m18aqlK4TOTALTV/index.m3u8',
-    isWorking: true,
-    latencyMs: 52,
-  },
-  {
-    id: 'iptv-chardikla-timetv',
-    name: 'Chardikla Time TV',
-    group: 'News',
-    resolution: '1080P',
-    language: 'Punjabi',
-    region: 'punjabi',
-    logo: 'https://xstreamcp-assets-msp.streamready.in/assets/LIVETV/LIVECHANNEL/LIVETV_LIVETVCHANNEL_CHARDIKLA_TIME_TV/images/LOGO_HD/image.png',
-    streamUrl: 'https://chardikalagurbanitv.gigabitcdn.net/in-chardikala/chardikala-timetv/playlist.m3u8',
-    isWorking: true,
-    latencyMs: 49,
-  },
-  {
-    id: 'iptv-living-india-news',
-    name: 'Living India News',
-    group: 'News',
-    resolution: '1080P',
-    language: 'Punjabi',
-    region: 'punjabi',
-    logo: 'https://papaji.freetvindia.com/media/Living_India_News.png',
-    streamUrl: 'https://livingindiaottlive.akamaized.net/livingindia/index.m3u8',
-    isWorking: true,
-    latencyMs: 50,
-  },
-  {
-    id: 'iptv-abpnews-hd',
-    name: 'ABP News HD',
-    group: 'News',
-    resolution: '1080P',
-    language: 'Hindi',
-    region: 'hindi',
-    logo: 'https://dtil.tmsimg.com/assets/s158138_ld_h15_aa.png?lock=720x540',
-    streamUrl: 'https://d1rc86nwwc9fag.cloudfront.net/vglive-sk-472500/abpnews/master.m3u8',
-    isWorking: true,
-    latencyMs: 46,
-  },
-  {
-    id: 'iptv-nasa-tv',
-    name: 'NASA TV Live HD',
-    group: 'Science',
-    resolution: '1080P',
-    language: 'English',
-    region: 'english',
-    logo: 'https://images.unsplash.com/photo-1451187580459-43490279c0fa?auto=format&fit=crop&w=200&q=80',
-    streamUrl: 'https://ntv1.akamaized.net/hls/live/2014075/NASA-NTV1-HLS/master.m3u8',
-    isWorking: true,
-    latencyMs: 40,
-  }
-];
+import { VERIFIED_FALLBACK_CHANNELS } from '../data/verifiedChannels';
+import { STORAGE_KEYS, readStorageJSON, writeStorageJSON } from '../utils/storage';
 
 interface IPTVGuideViewProps {
   onPlayChannel: (stream: StreamItem) => void;
@@ -179,8 +58,6 @@ const GENRE_SUB_FILTERS = [
   { id: 'science', label: '🔬 Science & Discovery', icon: Globe, hint: 'NASA, Space, Tech' },
 ];
 
-const FAVORITES_STORAGE_KEY = 'caststream_iptv_favorites';
-
 export const IPTVGuideView: React.FC<IPTVGuideViewProps> = ({ onPlayChannel }) => {
   // Dual-Tier Filter state: Region (Tier 1) + Genre Sub-Filter (Tier 2)
   const [activeRegion, setActiveRegion] = useState<string>('all-selected');
@@ -200,12 +77,9 @@ export const IPTVGuideView: React.FC<IPTVGuideViewProps> = ({ onPlayChannel }) =
     setVisibleCount(36);
   }, [activeRegion, activeGenre, searchQuery]);
 
-  // Load saved favorites
+  // Load saved favorites (auto-migrates legacy caststream_iptv_favorites)
   useEffect(() => {
-    try {
-      const raw = localStorage.getItem(FAVORITES_STORAGE_KEY);
-      if (raw) setFavorites(JSON.parse(raw));
-    } catch {}
+    setFavorites(readStorageJSON<string[]>(STORAGE_KEYS.IPTV_FAVORITES, []));
   }, []);
 
   const toggleFavorite = (channelId: string, e?: React.MouseEvent) => {
@@ -215,9 +89,7 @@ export const IPTVGuideView: React.FC<IPTVGuideViewProps> = ({ onPlayChannel }) =
       const next = prev.includes(channelId)
         ? prev.filter((id) => id !== channelId)
         : [channelId, ...prev];
-      try {
-        localStorage.setItem(FAVORITES_STORAGE_KEY, JSON.stringify(next));
-      } catch {}
+      writeStorageJSON(STORAGE_KEYS.IPTV_FAVORITES, next);
       return next;
     });
   };
@@ -234,22 +106,22 @@ export const IPTVGuideView: React.FC<IPTVGuideViewProps> = ({ onPlayChannel }) =
       const res = await fetch(url);
       if (res.ok) {
         const data = await res.json();
-        if (data.success && data.channels) {
+        if (data.success && Array.isArray(data.channels)) {
           setChannels(data.channels);
           return;
         }
       }
       throw new Error('API server offline');
     } catch {
-      // Graceful Serverless Fallback: Use verified direct streams when running standalone
-      let filtered = VERIFIED_QUICK_CHANNELS;
-      if (region !== 'all-selected' && region !== 'all') {
+      // Graceful fallback to shared verified broadcast list when running standalone
+      let filtered = VERIFIED_FALLBACK_CHANNELS;
+      if (region !== 'all-selected' && region !== 'all-global' && region !== 'all') {
         filtered = filtered.filter((c) => c.region === region);
       }
       if (genre !== 'all') {
         filtered = filtered.filter((c) => c.group.toLowerCase() === genre.toLowerCase());
       }
-      setChannels(filtered.length > 0 ? filtered : VERIFIED_QUICK_CHANNELS);
+      setChannels(filtered.length > 0 ? filtered : VERIFIED_FALLBACK_CHANNELS);
     } finally {
       setIsLoading(false);
     }
@@ -555,7 +427,7 @@ export const IPTVGuideView: React.FC<IPTVGuideViewProps> = ({ onPlayChannel }) =
         </div>
 
         <div className="flex items-center gap-2 overflow-x-auto pb-1 no-scrollbar">
-          {VERIFIED_QUICK_CHANNELS.map((vCh, vIdx) => (
+          {VERIFIED_FALLBACK_CHANNELS.map((vCh, vIdx) => (
             <button
               key={vCh.id}
               id={`verified-quick-${vIdx}`}

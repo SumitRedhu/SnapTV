@@ -6,7 +6,17 @@ on:
       - '**'
     tags:
       - 'v*'
+      - '[0-9]*.[0-9]*.*'
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Release tag (optional, defaults to package.json version e.g. 1.1.0)'
+        required: false
+        default: ''
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 permissions:
   contents: write
@@ -22,22 +32,24 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Set up Node.js
+      - name: Set up Node.js 22
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: '22'
           cache: 'npm'
 
       - name: Compile Web Application Assets
         run: |
-          npm ci || npm install
+          npm ci
           npm run build
+          rm -rf app/src/main/assets/web
           mkdir -p app/src/main/assets/web
           cp -r dist/* app/src/main/assets/web/
-          echo "Web assets successfully bundled into app/src/main/assets/web"
+          rm -rf app/src/main/assets/web/assets/aistudio
+          echo "Web assets cleanly bundled into app/src/main/assets/web"
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: 'temurin'
           java-version: '17'
@@ -49,51 +61,80 @@ jobs:
             chmod +x gradlew
           fi
 
-      - name: Prepare Android Build Environment
+      - name: Prepare Android Build Environment & Signing
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          # 1. Enforce AndroidX in gradle.properties
           if [ ! -f "gradle.properties" ]; then
-            echo "Creating gradle.properties..."
             touch gradle.properties
           fi
           grep -q "android.useAndroidX" gradle.properties || echo "android.useAndroidX=true" >> gradle.properties
           grep -q "android.enableJetifier" gradle.properties || echo "android.enableJetifier=true" >> gradle.properties
-          echo "android.useAndroidX=true verified in gradle.properties"
 
-          # 2. Restore debug.keystore from debug.keystore.base64 or generate fallback
-          if [ ! -f "debug.keystore" ]; then
-            if [ -f "debug.keystore.base64" ]; then
-              echo "Restoring debug.keystore from debug.keystore.base64..."
-              base64 -d debug.keystore.base64 > debug.keystore
-            else
-              echo "Generating fallback debug.keystore..."
-              keytool -genkeypair -v -keystore debug.keystore -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -storepass android -keypass android -dname "CN=Android Debug,O=Android,C=US"
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "Decoding persistent release keystore from GitHub Secrets..."
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > release.keystore
+            echo "KEYSTORE_PATH=$(pwd)/release.keystore" >> "$GITHUB_ENV"
+            echo "KEYSTORE_PASSWORD=$ANDROID_KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "KEY_ALIAS=$ANDROID_KEY_ALIAS" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=$ANDROID_KEY_PASSWORD" >> "$GITHUB_ENV"
+            echo "BUILD_VARIANT=release" >> "$GITHUB_ENV"
+          else
+            echo "No ANDROID_KEYSTORE_BASE64 secret found; using fallback debug keystore."
+            if [ ! -f "debug.keystore" ]; then
+              if [ -f "debug.keystore.base64" ]; then
+                base64 -d debug.keystore.base64 > debug.keystore
+              else
+                keytool -genkeypair -v -keystore debug.keystore -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -storepass android -keypass android -dname "CN=Android Debug,O=Android,C=US"
+              fi
             fi
+            echo "BUILD_VARIANT=debug" >> "$GITHUB_ENV"
           fi
 
-          # 3. Ensure .env file exists for build environment
           if [ ! -f ".env" ] && [ -f ".env.example" ]; then
             cp .env.example .env
           fi
 
-      - name: Build Debug APK
+      - name: Build Android APK
+        env:
+          INPUT_RELEASE_TAG: ${{ github.event.inputs.release_tag }}
         run: |
-          if [ -f "./gradlew" ]; then
-            ./gradlew assembleDebug -Djava.awt.headless=true --stacktrace
-          else
-            gradle assembleDebug -Djava.awt.headless=true --stacktrace
+          VERSION_NAME=$(node -p "require('./package.json').version || '1.1.0'")
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            VERSION_NAME="${GITHUB_REF_NAME#v}"
+          elif [ -n "$INPUT_RELEASE_TAG" ]; then
+            VERSION_NAME="${INPUT_RELEASE_TAG#v}"
           fi
+          echo "VERSION_NAME=${VERSION_NAME}" >> "$GITHUB_ENV"
+
+          GRADLE_TASK="assembleDebug"
+          if [ "$BUILD_VARIANT" = "release" ]; then
+            GRADLE_TASK="assembleRelease"
+          fi
+
+          echo "Running ./gradlew ${GRADLE_TASK} (versionCode=${{ github.run_number }}, versionName=${VERSION_NAME})"
+          ./gradlew "${GRADLE_TASK}" \
+            -PversionCode="${{ github.run_number }}" \
+            -PversionName="${VERSION_NAME}" \
+            -Djava.awt.headless=true \
+            --stacktrace
 
       - name: Locate and Rename APK
         run: |
           mkdir -p release-output
-          APK_FILE=$(find app/build/outputs/apk/debug/ -name "*.apk" 2>/dev/null | head -n 1)
-          if [ -z "$APK_FILE" ]; then
-            APK_FILE=$(find .build-outputs/ -name "*.apk" 2>/dev/null | head -n 1)
+          if [ "$BUILD_VARIANT" = "release" ]; then
+            APK_FILE=$(find app/build/outputs/apk/release/ -name "*.apk" 2>/dev/null | head -n 1)
+          else
+            APK_FILE=$(find app/build/outputs/apk/debug/ -name "*.apk" 2>/dev/null | head -n 1)
           fi
+
           if [ -z "$APK_FILE" ]; then
-            APK_FILE=$(find . -name "*debug*.apk" 2>/dev/null | head -n 1)
+            APK_FILE=$(find app/build/outputs/apk/ -name "*.apk" 2>/dev/null | head -n 1)
           fi
+
           echo "Found APK at: $APK_FILE"
           if [ -n "$APK_FILE" ] && [ -f "$APK_FILE" ]; then
             cp "$APK_FILE" release-output/SnapTV.apk
@@ -106,26 +147,38 @@ jobs:
       - name: Upload APK as Workflow Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: SnapTV-APK
+          name: SnapTV-APK-${{ env.BUILD_VARIANT }}
           path: release-output/SnapTV.apk
           retention-days: 30
 
       - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_RELEASE_TAG: ${{ github.event.inputs.release_tag }}
         run: |
-          VERSION=$(grep "versionName" app/build.gradle.kts | head -n 1 | awk -F '"' '{print $2}')
-          if [ -z "$VERSION" ]; then
-            VERSION="1.0.0"
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            TITLE="SnapTV ${TAG}"
+          elif [ -n "$INPUT_RELEASE_TAG" ]; then
+            TAG="$INPUT_RELEASE_TAG"
+            TITLE="SnapTV ${TAG}"
+          else
+            TAG="${VERSION_NAME}"
+            TITLE="SnapTV ${VERSION_NAME}"
           fi
 
-          # Unique tag prevents duplicate tag conflicts
-          TAG="v${VERSION}-b${{ github.run_number }}"
-          TITLE="SnapTV v${VERSION} (Build #${{ github.run_number }})"
+          SIGN_NOTE="Signed with persistent release keystore (in-place upgrades supported)."
+          if [ "$BUILD_VARIANT" != "release" ]; then
+            SIGN_NOTE="Signed with fallback debug keystore (configure ANDROID_KEYSTORE_BASE64 secret for seamless in-place upgrades)."
+          fi
 
           echo "Publishing release: $TAG"
-          gh release create "$TAG" release-output/SnapTV.apk \
-            --title "$TITLE" \
-            --notes "Automated release of SnapTV APK for Android TV and Phones. Standalone serverless mode enabled." \
-            --latest
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-output/SnapTV.apk --clobber
+          else
+            gh release create "$TAG" release-output/SnapTV.apk \
+              --title "$TITLE" \
+              --notes "SnapTV APK for Android TV & Mobile (${BUILD_VARIANT} build #${{ github.run_number }}). ${SIGN_NOTE}" \
+              --latest
+          fi

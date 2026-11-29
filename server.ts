@@ -1,8 +1,9 @@
-import express, { Request, Response } from 'express';
+import express from 'express';
+import type { Request, Response } from 'express';
+import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
-import { GoogleGenAI } from '@google/genai';
 
 dotenv.config();
 
@@ -11,9 +12,13 @@ const __dirname = path.dirname(__filename);
 
 const app = express();
 const PORT = Number(process.env.PORT) || 3000;
-const isProduction = process.env.NODE_ENV === 'production';
+const distDir = path.resolve(__dirname, 'dist');
+const isProduction =
+  process.env.NODE_ENV === 'production' ||
+  (process.env.VITE_DEV_MODE !== 'true' && fs.existsSync(path.join(distDir, 'index.html')));
 
-app.use(express.json({ limit: '10mb' }));
+app.disable('x-powered-by');
+app.use(express.json({ limit: '1mb' }));
 
 import {
   BOLLYSTREAM_VAULT,
@@ -21,20 +26,56 @@ import {
   KNOWN_HDHUB_MIRRORS,
   activeHDHubMirror,
   setActiveHDHubMirror,
-  KNOWN_VEGAMOVIES_MIRRORS,
   activeVegaMirror,
-  setActiveVegaMirror,
   pingMirror
 } from './server-providers.ts';
 
-import { getIPTVChannels, searchIPTVChannels, checkStreamHealth } from './server-iptv.ts';
+import { getIPTVChannels } from './server-iptv.ts';
+
+import {
+  PayloadTooLargeError,
+  UnsafeUrlError,
+  assertSafePublicUrl,
+  createRateLimiter,
+  extractBearerToken,
+  generatePairingCode,
+  generateSecureToken,
+  getClientIp,
+  getScopedCorsOrigin,
+  readResponseWithCap,
+  safeEqual,
+  safeFetch,
+  validateAllowedMirrorDomain
+} from './server-security.ts';
+
+// Rate limiters protecting catalog scraping, HLS proxying, and pairing endpoints
+const apiRateLimiter = createRateLimiter({ windowMs: 60_000, max: 120, keyPrefix: 'api' });
+const scrapeRateLimiter = createRateLimiter({ windowMs: 60_000, max: 30, keyPrefix: 'scrape' });
+const hlsProxyRateLimiter = createRateLimiter({ windowMs: 60_000, max: 240, keyPrefix: 'hls' });
+const pairingRateLimiter = createRateLimiter({ windowMs: 60_000, max: 15, keyPrefix: 'pair' });
+
+app.use('/api', (req, res, next) => {
+  if (req.path.startsWith('/proxy/hls')) {
+    next();
+    return;
+  }
+  apiRateLimiter(req, res, next);
+});
 
 // Default HDHub4u base domain
-const DEFAULT_HDHUB_DOMAIN = 'https://new11.hdhub4u.cl';
+const DEFAULT_HDHUB_DOMAIN = 'https://new17.hdhub4u.cl';
 
-// In-memory TV Remote Pairing Sessions
+const MAX_HTML_BYTES = 3 * 1024 * 1024; // 3 MB
+const MAX_PLAYLIST_BYTES = 2 * 1024 * 1024; // 2 MB
+const MAX_MEDIA_SEGMENT_BYTES = 25 * 1024 * 1024; // 25 MB
+const MAX_REMOTE_QUEUE = 30;
+const ALLOWED_REMOTE_ACTIONS = new Set(['dpad', 'tab', 'play_stream', 'playback']);
+
+// In-memory TV Remote Pairing Sessions with per-role Bearer tokens
 interface RemoteSession {
   code: string;
+  tvToken: string;
+  phoneToken: string;
   createdAt: number;
   lastSeen: number;
   queue: Array<{
@@ -51,15 +92,23 @@ interface RemoteSession {
 }
 
 const remoteSessions = new Map<string, RemoteSession>();
+const joinLockouts = new Map<string, { attempts: number; lockedUntil: number }>();
 
-setInterval(() => {
-  const cutoff = Date.now() - 6 * 60 * 60 * 1000;
+const sessionCleanupTimer = setInterval(() => {
+  const now = Date.now();
+  const cutoff = now - 6 * 60 * 60 * 1000;
   for (const [code, sess] of remoteSessions.entries()) {
     if (sess.lastSeen < cutoff) {
       remoteSessions.delete(code);
     }
   }
+  for (const [ip, state] of joinLockouts.entries()) {
+    if (state.lockedUntil <= now && state.attempts > 0) {
+      joinLockouts.delete(ip);
+    }
+  }
 }, 60 * 1000);
+sessionCleanupTimer.unref?.();
 
 // Helper to clean movie title and extract metadata
 function parseTitleMetadata(rawTitle: string) {
@@ -149,21 +198,17 @@ async function fetchWithHDHubMirrorFallback(pathOrUrl: string, preferredDomain?:
   for (const domain of candidates) {
     try {
       const targetUrl = `${domain}${path}`;
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 6500);
-
-      const res = await fetch(targetUrl, {
-        signal: controller.signal,
-        redirect: 'follow',
+      const { response: res, finalUrl } = await safeFetch(targetUrl, {
+        timeoutMs: 6500,
         headers: {
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
           'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'
         }
       });
-      clearTimeout(timeoutId);
 
       if (res.ok) {
-        const html = await res.text();
+        const htmlBuf = await readResponseWithCap(res, MAX_HTML_BYTES);
+        const html = htmlBuf.toString('utf-8');
         const hasCatalogItems =
           html.includes('class="thumb"') ||
           html.includes('class=\x27thumb\x27') ||
@@ -174,8 +219,8 @@ async function fetchWithHDHubMirrorFallback(pathOrUrl: string, preferredDomain?:
         if (hasCatalogItems) {
           let effectiveDomain = domain;
           try {
-            const finalOrigin = new URL(res.url).origin;
-            if (finalOrigin && (finalOrigin.includes('hdhub4u') || finalOrigin.includes('.cl'))) {
+            const finalOrigin = finalUrl.origin;
+            if (finalOrigin && /(^|\.)hdhub4u\.[a-z]{2,10}$/i.test(finalUrl.hostname)) {
               effectiveDomain = finalOrigin;
             }
           } catch {}
@@ -196,9 +241,102 @@ async function fetchWithHDHubMirrorFallback(pathOrUrl: string, preferredDomain?:
   throw new Error(`HDHub4u mirrors failed to respond. ${lastError ? lastError.message : ''}`);
 }
 
-// Scrape HDHub4u Category Catalog with Mirror Fallback
-// Scrape HDHub4u Category Catalog with Mirror Fallback & Multi-Page Support
+// Scrape HDHub4u Category Catalog with Pingora Index + Automatic Live Mirror Discovery + HTML Fallback
 async function scrapeHDHubCatalog(category: string, domain = DEFAULT_HDHUB_DOMAIN, page = 1) {
+  // 1. Fast structured lookup via HDHub4u's official Pingora index (auto-discovers latest active mirror)
+  try {
+    const filterMap: Record<string, string> = {
+      bollywood: 'category:BollyWood',
+      hollywood: 'category:HollyWood',
+      webseries: 'category:Web-Series',
+      south: 'category:South',
+      hindidubbed: 'category:Dual Audio',
+      action: 'category:Action',
+      animated: 'category:Animation',
+    };
+    const filterBy = filterMap[category];
+    const limit = category === 'webseries' ? 30 : 24;
+    const apiUrl = new URL('https://search.pingora.fyi/collections/post/documents/search');
+    apiUrl.searchParams.set('q', '*');
+    apiUrl.searchParams.set('sort_by', 'sort_by_date:desc');
+    apiUrl.searchParams.set('limit', String(limit));
+    apiUrl.searchParams.set('page', String(page));
+    apiUrl.searchParams.set('highlight_fields', 'none');
+    apiUrl.searchParams.set('use_cache', 'true');
+    if (filterBy) {
+      apiUrl.searchParams.set('filter_by', filterBy);
+    }
+
+    const { response: apiRes } = await safeFetch(apiUrl.toString(), {
+      timeoutMs: 6500,
+      headers: {
+        Referer: 'https://hdhub4u.hot/',
+        Origin: 'https://hdhub4u.hot',
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+      },
+    });
+
+    if (apiRes.ok) {
+      const jsonBuf = await readResponseWithCap(apiRes, MAX_HTML_BYTES);
+      const data = JSON.parse(jsonBuf.toString('utf-8'));
+      if (Array.isArray(data.hits) && data.hits.length > 0) {
+        const movies: any[] = [];
+        const seenUrls = new Set<string>();
+
+        for (let i = 0; i < data.hits.length; i++) {
+          const doc = data.hits[i]?.document;
+          if (!doc || !doc.post_title || !doc.permalink) continue;
+
+          // Only update active mirror from the newest post on page 1 of 'latest',
+          // then rewrite older permalinks onto the active live mirror so detail fetches never hit expired domains
+          let fullUrl = String(doc.permalink);
+          try {
+            const parsedLink = new URL(fullUrl);
+            if (/(^|\.)hdhub4u\.[a-z]{2,10}$/i.test(parsedLink.hostname)) {
+              if (
+                i === 0 &&
+                page === 1 &&
+                (category === 'latest' || !category) &&
+                parsedLink.origin !== activeHDHubMirror &&
+                !parsedLink.hostname.endsWith('.deal') &&
+                !parsedLink.hostname.endsWith('.hot')
+              ) {
+                setActiveHDHubMirror(parsedLink.origin);
+              }
+              fullUrl = `${activeHDHubMirror}${parsedLink.pathname}${parsedLink.search}`;
+            }
+          } catch {}
+
+          if (seenUrls.has(fullUrl)) continue;
+          seenUrls.add(fullUrl);
+
+          const rawTitle = String(doc.post_title);
+          const meta = parseTitleMetadata(rawTitle);
+          const categories: string[] = Array.isArray(doc.category) ? doc.category : [];
+
+          movies.push({
+            id: generateMovieId(fullUrl, i),
+            title: rawTitle.replace(/<[^>]+>/g, '').trim(),
+            cleanTitle: meta.cleanTitle,
+            year: meta.year,
+            poster: doc.post_thumbnail || 'https://images.unsplash.com/photo-1536440136628-849c177e76a1?auto=format&fit=crop&w=400&q=80',
+            url: fullUrl,
+            category: category || categories[0] || 'Latest Releases',
+            languages: meta.languages,
+            qualities: meta.qualities,
+            isSeries: meta.isSeries || categories.some((c) => /series|season/i.test(c)) || /Season|Series|Episode/i.test(rawTitle),
+          });
+        }
+
+        if (movies.length > 0) {
+          return movies;
+        }
+      }
+    }
+  } catch {
+    // Fall back to direct HTML mirror scraping below
+  }
+
   let basePath = '/';
   switch (category) {
     case 'bollywood': basePath = '/category/bollywood-movies/'; break;
@@ -391,15 +529,17 @@ async function scrapeHDHubSearch(query: string, domain = DEFAULT_HDHUB_DOMAIN) {
 
 // Scrape HDHub4u Movie Details Page with deep stream resolution
 async function scrapeHDHubMovieDetails(postUrl: string) {
+  await assertSafePublicUrl(postUrl);
   let html = '';
   try {
-    const res = await fetch(postUrl, {
+    const { response: res } = await safeFetch(postUrl, {
+      timeoutMs: 7000,
       headers: {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
       }
     });
     if (res.ok) {
-      html = await res.text();
+      html = (await readResponseWithCap(res, MAX_HTML_BYTES)).toString('utf-8');
     }
   } catch {}
 
@@ -451,13 +591,14 @@ async function scrapeHDHubMovieDetails(postUrl: string) {
 
   if (playDriveEmbedUrl) {
     try {
-      const pdRes = await fetch(playDriveEmbedUrl, {
+      const { response: pdRes } = await safeFetch(playDriveEmbedUrl, {
+        timeoutMs: 6000,
         headers: {
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
         }
       });
       if (pdRes.ok) {
-        const pdHtml = await pdRes.text();
+        const pdHtml = (await readResponseWithCap(pdRes, MAX_HTML_BYTES)).toString('utf-8');
         const marker = 'window.__PA_PLAY__ = ';
         const sIdx = pdHtml.indexOf(marker);
         if (sIdx !== -1) {
@@ -813,8 +954,8 @@ async function scrapeVegaCatalog(category = 'latest', domain = activeVegaMirror,
     targetPath = '/web-series/';
   } else if (category === 'action' || category === 'hollywood') {
     targetPath = '/movies-by-genres/action/';
-  } else if (category === '2024' || category === 'south') {
-    targetPath = '/movies-by-year/2024/';
+  } else if (category === 'south') {
+    targetPath = '/category/south-indian-movies/';
   }
 
   if (page > 1) {
@@ -825,18 +966,15 @@ async function scrapeVegaCatalog(category = 'latest', domain = activeVegaMirror,
   let html = '';
 
   try {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 6000);
-    const res = await fetch(targetUrl, {
-      signal: controller.signal,
+    const { response: res } = await safeFetch(targetUrl, {
+      timeoutMs: 6000,
       headers: {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
         'Referer': `${domain}/`,
       }
     });
-    clearTimeout(timeout);
     if (res.ok) {
-      html = await res.text();
+      html = (await readResponseWithCap(res, MAX_HTML_BYTES)).toString('utf-8');
     }
   } catch (err: any) {
     console.warn(`[VegaMovies] Catalog fetch failed for ${targetUrl}:`, err.message);
@@ -925,7 +1063,14 @@ async function scrapeVegaCatalog(category = 'latest', domain = activeVegaMirror,
 
   // Fallback to high-speed Typesense search index if HTML scraping was blocked or empty
   if (movies.length === 0) {
-    const fallbackQuery = category === 'webseries' ? 'season' : (category === 'action' ? 'action' : 'hindi');
+    const fallbackQuery =
+      category === 'webseries'
+        ? 'season'
+        : category === 'south'
+        ? 'south hindi'
+        : category === 'action' || category === 'hollywood'
+        ? 'action'
+        : 'hindi';
     return await scrapeVegaSearch(fallbackQuery, domain);
   }
 
@@ -939,17 +1084,13 @@ async function scrapeVegaSearch(query: string, domain = activeVegaMirror) {
   try {
     const cleanDomain = domain.replace(/\/+$/, '');
     const apiUrl = `${cleanDomain}/ts-search.php?q=${encodeURIComponent(cleanQ)}&page=1`;
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 6000);
-
-    const res = await fetch(apiUrl, {
-      signal: controller.signal,
+    const { response: res } = await safeFetch(apiUrl, {
+      timeoutMs: 6000,
       headers: {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
         'Referer': `${cleanDomain}/search.html?q=${encodeURIComponent(cleanQ)}`,
       }
     });
-    clearTimeout(timeout);
 
     if (res.ok) {
       const data = await res.json();
@@ -996,19 +1137,17 @@ async function scrapeVegaSearch(query: string, domain = activeVegaMirror) {
 }
 
 async function scrapeVegaMovieDetails(postUrl: string, imdbIdHint?: string) {
+  await assertSafePublicUrl(postUrl);
   let html = '';
   try {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 6000);
-    const res = await fetch(postUrl, {
-      signal: controller.signal,
+    const { response: res } = await safeFetch(postUrl, {
+      timeoutMs: 6000,
       headers: {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
       }
     });
-    clearTimeout(timeout);
     if (res.ok) {
-      html = await res.text();
+      html = (await readResponseWithCap(res, MAX_HTML_BYTES)).toString('utf-8');
     }
   } catch (err: any) {
     console.warn('[VegaMovies] Movie page fetch error:', err.message);
@@ -1042,13 +1181,14 @@ async function scrapeVegaMovieDetails(postUrl: string, imdbIdHint?: string) {
   let directHlsUrl: string | null = null;
   if (directWatchUrl && directWatchUrl.includes('playdrive.vip')) {
     try {
-      const pdRes = await fetch(directWatchUrl, {
+      const { response: pdRes } = await safeFetch(directWatchUrl, {
+        timeoutMs: 6000,
         headers: {
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
         }
       });
       if (pdRes.ok) {
-        const pdHtml = await pdRes.text();
+        const pdHtml = (await readResponseWithCap(pdRes, MAX_HTML_BYTES)).toString('utf-8');
         const marker = 'window.__PA_PLAY__ = ';
         const sIdx = pdHtml.indexOf(marker);
         if (sIdx !== -1) {
@@ -1211,38 +1351,46 @@ async function scrapeVegaMovieDetails(postUrl: string, imdbIdHint?: string) {
 }
 
 // HDHub4u Catalog API
-app.get('/api/hdhub/catalog', async (req: Request, res: Response) => {
+app.get('/api/hdhub/catalog', scrapeRateLimiter, async (req: Request, res: Response) => {
   try {
     const category = (req.query.category as string) || 'latest';
-    const domain = (req.query.domain as string) || DEFAULT_HDHUB_DOMAIN;
-    const page = parseInt((req.query.page as string) || '1', 10);
+    const rawDomain = req.query.domain as string | undefined;
+    const domain = rawDomain
+      ? await validateAllowedMirrorDomain(rawDomain, 'hdhub', { requireDns: false })
+      : activeHDHubMirror || DEFAULT_HDHUB_DOMAIN;
+    const page = Math.max(1, Math.min(20, parseInt((req.query.page as string) || '1', 10) || 1));
     const movies = await scrapeHDHubCatalog(category, domain, page);
-    res.json({ success: true, movies, page, count: movies.length });
+    res.json({ success: true, movies, page, count: movies.length, activeDomain: activeHDHubMirror });
   } catch (err: any) {
+    const status = err instanceof UnsafeUrlError ? err.statusCode : 500;
     console.error('HDHub Catalog scrape error:', err.message);
-    res.status(500).json({ success: false, error: err.message, movies: [] });
+    res.status(status).json({ success: false, error: err.message, movies: [] });
   }
 });
 
 // HDHub4u Search API
-app.get('/api/hdhub/search', async (req: Request, res: Response) => {
+app.get('/api/hdhub/search', scrapeRateLimiter, async (req: Request, res: Response) => {
   try {
     const q = req.query.q as string;
     if (!q || !q.trim()) {
       res.status(400).json({ error: 'Search query required' });
       return;
     }
-    const domain = (req.query.domain as string) || DEFAULT_HDHUB_DOMAIN;
+    const rawDomain = req.query.domain as string | undefined;
+    const domain = rawDomain
+      ? await validateAllowedMirrorDomain(rawDomain, 'hdhub', { requireDns: false })
+      : activeHDHubMirror || DEFAULT_HDHUB_DOMAIN;
     const movies = await scrapeHDHubSearch(q, domain);
-    res.json({ success: true, movies });
+    res.json({ success: true, movies, activeDomain: activeHDHubMirror });
   } catch (err: any) {
+    const status = err instanceof UnsafeUrlError ? err.statusCode : 500;
     console.error('HDHub Search error:', err.message);
-    res.status(500).json({ success: false, error: err.message, movies: [] });
+    res.status(status).json({ success: false, error: err.message, movies: [] });
   }
 });
 
 // HDHub4u Movie Details API
-app.get('/api/hdhub/movie', async (req: Request, res: Response) => {
+app.get('/api/hdhub/movie', scrapeRateLimiter, async (req: Request, res: Response) => {
   try {
     const url = req.query.url as string;
     if (!url) {
@@ -1252,13 +1400,14 @@ app.get('/api/hdhub/movie', async (req: Request, res: Response) => {
     const details = await scrapeHDHubMovieDetails(url);
     res.json({ success: true, data: details });
   } catch (err: any) {
+    const status = err instanceof UnsafeUrlError ? err.statusCode : 500;
     console.error('HDHub Movie Details error:', err.message);
-    res.status(500).json({ success: false, error: err.message });
+    res.status(status).json({ success: false, error: err.message });
   }
 });
 
 // HDHub4u Dynamic Mirror Management APIs
-app.get('/api/hdhub/mirrors', async (req: Request, res: Response) => {
+app.get('/api/hdhub/mirrors', scrapeRateLimiter, async (_req: Request, res: Response) => {
   try {
     const pings = await Promise.all(
       KNOWN_HDHUB_MIRRORS.map(async (domain) => {
@@ -1279,18 +1428,19 @@ app.get('/api/hdhub/mirrors', async (req: Request, res: Response) => {
   }
 });
 
-app.post('/api/hdhub/set-domain', (req: Request, res: Response) => {
-  const { domain } = req.body;
-  if (!domain || typeof domain !== 'string') {
-    res.status(400).json({ error: 'Domain string required' });
-    return;
+app.post('/api/hdhub/set-domain', scrapeRateLimiter, async (req: Request, res: Response) => {
+  try {
+    const { domain } = req.body;
+    const validatedOrigin = await validateAllowedMirrorDomain(domain, 'hdhub');
+    const active = setActiveHDHubMirror(validatedOrigin);
+    res.json({ success: true, activeMirror: active });
+  } catch (err: any) {
+    const status = err instanceof UnsafeUrlError ? err.statusCode : 400;
+    res.status(status).json({ success: false, error: err.message || 'Invalid mirror domain' });
   }
-  const clean = domain.trim().replace(/\/+$/, '');
-  const active = setActiveHDHubMirror(clean);
-  res.json({ success: true, activeMirror: active });
 });
 
-app.post('/api/hdhub/auto-detect', async (req: Request, res: Response) => {
+app.post('/api/hdhub/auto-detect', scrapeRateLimiter, async (_req: Request, res: Response) => {
   try {
     const pings = await Promise.all(
       KNOWN_HDHUB_MIRRORS.map(m => pingMirror(m))
@@ -1309,7 +1459,7 @@ app.post('/api/hdhub/auto-detect', async (req: Request, res: Response) => {
 });
 
 // Multi-Integrator Content Provider API
-app.get('/api/providers', (req: Request, res: Response) => {
+app.get('/api/providers', (_req: Request, res: Response) => {
   res.json({
     success: true,
     providers: [
@@ -1344,38 +1494,46 @@ app.get('/api/providers', (req: Request, res: Response) => {
 });
 
 // VegaMovies Catalog API
-app.get('/api/vegamovies/catalog', async (req: Request, res: Response) => {
+app.get('/api/vegamovies/catalog', scrapeRateLimiter, async (req: Request, res: Response) => {
   try {
     const category = (req.query.category as string) || 'latest';
-    const domain = (req.query.domain as string) || activeVegaMirror;
-    const page = parseInt((req.query.page as string) || '1', 10);
+    const rawDomain = req.query.domain as string | undefined;
+    const domain = rawDomain
+      ? await validateAllowedMirrorDomain(rawDomain, 'vega')
+      : activeVegaMirror;
+    const page = Math.max(1, Math.min(20, parseInt((req.query.page as string) || '1', 10) || 1));
     const movies = await scrapeVegaCatalog(category, domain, page);
     res.json({ success: true, movies, page, count: movies.length });
   } catch (err: any) {
+    const status = err instanceof UnsafeUrlError ? err.statusCode : 500;
     console.error('VegaMovies Catalog scrape error:', err.message);
-    res.status(500).json({ success: false, error: err.message, movies: [] });
+    res.status(status).json({ success: false, error: err.message, movies: [] });
   }
 });
 
 // VegaMovies Search API (High Speed Typesense Index)
-app.get('/api/vegamovies/search', async (req: Request, res: Response) => {
+app.get('/api/vegamovies/search', scrapeRateLimiter, async (req: Request, res: Response) => {
   try {
     const q = req.query.q as string;
     if (!q || !q.trim()) {
       res.status(400).json({ error: 'Search query required' });
       return;
     }
-    const domain = (req.query.domain as string) || activeVegaMirror;
+    const rawDomain = req.query.domain as string | undefined;
+    const domain = rawDomain
+      ? await validateAllowedMirrorDomain(rawDomain, 'vega')
+      : activeVegaMirror;
     const movies = await scrapeVegaSearch(q, domain);
     res.json({ success: true, movies });
   } catch (err: any) {
+    const status = err instanceof UnsafeUrlError ? err.statusCode : 500;
     console.error('VegaMovies Search error:', err.message);
-    res.status(500).json({ success: false, error: err.message, movies: [] });
+    res.status(status).json({ success: false, error: err.message, movies: [] });
   }
 });
 
 // VegaMovies Movie Details API (With Universal Multi-Server Embeds)
-app.get('/api/vegamovies/movie', async (req: Request, res: Response) => {
+app.get('/api/vegamovies/movie', scrapeRateLimiter, async (req: Request, res: Response) => {
   try {
     const url = req.query.url as string;
     const imdbId = req.query.imdbId as string;
@@ -1386,37 +1544,10 @@ app.get('/api/vegamovies/movie', async (req: Request, res: Response) => {
     const details = await scrapeVegaMovieDetails(url, imdbId);
     res.json({ success: true, data: details });
   } catch (err: any) {
+    const status = err instanceof UnsafeUrlError ? err.statusCode : 500;
     console.error('VegaMovies Movie Details error:', err.message);
-    res.status(500).json({ success: false, error: err.message });
+    res.status(status).json({ success: false, error: err.message });
   }
-});
-
-// VegaMovies Dynamic Mirror Management APIs
-app.get('/api/vegamovies/mirrors', async (req: Request, res: Response) => {
-  try {
-    const pings = await Promise.all(
-      KNOWN_VEGAMOVIES_MIRRORS.map(async (domain) => {
-        const ping = await pingMirror(domain);
-        return {
-          ...ping,
-          isCurrent: domain === activeVegaMirror
-        };
-      })
-    );
-    res.json({ success: true, activeMirror: activeVegaMirror, mirrors: pings });
-  } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message });
-  }
-});
-
-app.post('/api/vegamovies/set-domain', (req: Request, res: Response) => {
-  const { domain } = req.body;
-  if (!domain || typeof domain !== 'string') {
-    res.status(400).json({ error: 'Valid domain required' });
-    return;
-  }
-  const clean = setActiveVegaMirror(domain);
-  res.json({ success: true, activeMirror: clean });
 });
 
 // BollyStream OTT Catalog API
@@ -1477,7 +1608,7 @@ app.get('/api/bollystream/search', (req: Request, res: Response) => {
 });
 
 // Golden Hindi Cinema Archive Catalog API
-app.get('/api/archive/catalog', (req: Request, res: Response) => {
+app.get('/api/archive/catalog', (_req: Request, res: Response) => {
   res.json({ success: true, movies: HINDI_ARCHIVE_VAULT });
 });
 
@@ -1502,31 +1633,7 @@ app.get('/api/iptv/channels', async (req: Request, res: Response) => {
   }
 });
 
-app.get('/api/iptv/search', async (req: Request, res: Response) => {
-  try {
-    const q = (req.query.q as string) || '';
-    const channels = await searchIPTVChannels(q);
-    res.json({ success: true, channels });
-  } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message, channels: [] });
-  }
-});
-
-app.post('/api/iptv/check-health', async (req: Request, res: Response) => {
-  try {
-    const { streamUrl } = req.body;
-    if (!streamUrl) {
-      res.status(400).json({ success: false, error: 'streamUrl parameter is required' });
-      return;
-    }
-    const health = await checkStreamHealth(streamUrl);
-    res.json({ success: true, health });
-  } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message });
-  }
-});
-
-app.get('/api/iptv/categories', (req: Request, res: Response) => {
+app.get('/api/iptv/categories', (_req: Request, res: Response) => {
   res.json({
     success: true,
     regions: [
@@ -1550,76 +1657,19 @@ app.get('/api/iptv/categories', (req: Request, res: Response) => {
   });
 });
 
-
-// Curated verified web streams for fallback and live TV
-const CURATED_TV_FEEDS = [
-  {
-    id: 'nasa-live',
-    title: 'NASA TV — Live Space Missions & Earth Views',
-    category: 'Science & Space',
-    badge: 'LIVE HLS',
-    duration: '24/7 Live Stream',
-    streamUrl: 'https://ntv1.akamaized.net/hls/live/2014075/NASA-NTV1-HLS/master.m3u8',
-    backupUrl: 'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/WeAreGoingOnBullrun.mp4',
-    sourceUrl: 'https://www.nasa.gov/live',
-    thumbnail: 'https://images.unsplash.com/photo-1451187580459-43490279c0fa?auto=format&fit=crop&w=800&q=80',
-    description: 'Official continuous high-definition broadcast of astronaut spacewalks, rocket launches, and views of Earth from the ISS.',
-    resolution: '1080p 60fps',
-    format: 'HLS / m3u8'
-  },
-  {
-    id: 'tears-of-steel',
-    title: 'Tears of Steel (Sci-Fi Cinema 4K)',
-    category: 'Cinema & Short Films',
-    badge: '4K CINEMA',
-    duration: '12 min',
-    streamUrl: 'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/TearsOfSteel.mp4',
-    sourceUrl: 'https://mango.blender.org/',
-    thumbnail: 'https://images.unsplash.com/photo-1518709268805-4e9042af9f23?auto=format&fit=crop&w=800&q=80',
-    description: 'VFX open-source dystopian sci-fi short film set in Amsterdam with towering robotic sentinels and cybernetic warriors.',
-    resolution: '4K Ultra-HD',
-    format: 'MP4 Web Stream'
-  },
-  {
-    id: 'sintel-fantasy',
-    title: 'Sintel: The Dragon Quest (Animation)',
-    category: 'Cinema & Short Films',
-    badge: 'HD ANIMATION',
-    duration: '15 min',
-    streamUrl: 'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/Sintel.mp4',
-    sourceUrl: 'https://durian.blender.org/',
-    thumbnail: 'https://images.unsplash.com/photo-1578632767115-351597cf2477?auto=format&fit=crop&w=800&q=80',
-    description: 'An emotional animated fantasy quest through icy tundras and desert ruins following a lone heroine and a baby dragon.',
-    resolution: '1080p HD',
-    format: 'MP4 Web Stream'
-  },
-  {
-    id: 'big-buck-bunny',
-    title: 'Big Buck Bunny (Family Classic)',
-    category: 'Cinema & Short Films',
-    badge: 'FAMILY',
-    duration: '10 min',
-    streamUrl: 'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4',
-    sourceUrl: 'https://peach.blender.org/',
-    thumbnail: 'https://images.unsplash.com/photo-1535083783855-76ae62b2914e?auto=format&fit=crop&w=800&q=80',
-    description: 'A large forest rabbit stands up to forest bullies in this colorful comedy open animation showcase.',
-    resolution: '1080p 60fps',
-    format: 'MP4 Web Stream'
-  }
-];
-
-// Helper: Extract media stream from a website URL
+// Helper: Extract media stream from a validated public website URL
 async function extractMediaFromWeb(targetUrl: string) {
   const trimmed = targetUrl.trim();
+  const validated = await assertSafePublicUrl(trimmed);
 
-  if (/\.(mp4|m3u8|webm|ogg|mov)(\?.*)?$/i.test(trimmed)) {
-    const isHls = /\.m3u8(\?.*)?$/i.test(trimmed);
-    const fileName = trimmed.split('/').pop()?.split('?')[0] || 'Web Video Stream';
+  if (/\.(mp4|m3u8|webm|ogg|mov)(\?.*)?$/i.test(validated.pathname)) {
+    const isHls = /\.m3u8(\?.*)?$/i.test(validated.pathname);
+    const fileName = validated.pathname.split('/').pop() || 'Web Video Stream';
     return {
       title: decodeURIComponent(fileName.replace(/[-_]/g, ' ')),
-      description: `Direct web stream extracted from ${new URL(trimmed).hostname}`,
-      sourceUrl: trimmed,
-      streamUrl: trimmed,
+      description: `Direct web stream extracted from ${validated.hostname}`,
+      sourceUrl: validated.toString(),
+      streamUrl: validated.toString(),
       format: isHls ? 'HLS / m3u8' : 'Direct MP4/WebM',
       thumbnail: '',
       resolution: isHls ? 'Adaptive HLS' : 'Direct Web Stream',
@@ -1628,23 +1678,19 @@ async function extractMediaFromWeb(targetUrl: string) {
   }
 
   try {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 8000);
-
-    const res = await fetch(trimmed, {
+    const { response: res, finalUrl } = await safeFetch(validated.toString(), {
+      timeoutMs: 8000,
       headers: {
-        'User-Agent': 'Mozilla/5.0 (Linux; Android 12; BRAVIA 4K Build/BRAVIA_ATV) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/118.0.0.0 Safari/537.36',
+        'User-Agent': 'Mozilla/5.0 (Linux; Android 12; BRAVIA 4K Build/BRAVIA_ATV) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
         'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,video/*,*/*;q=0.8'
       },
-      signal: controller.signal
     });
-    clearTimeout(timeout);
 
     if (!res.ok) {
       throw new Error(`Failed to fetch web page: HTTP ${res.status}`);
     }
 
-    const html = await res.text();
+    const html = (await readResponseWithCap(res, MAX_PLAYLIST_BYTES)).toString('utf-8');
 
     let title = '';
     const ogTitleMatch = html.match(/<meta\s+property=["']og:title["']\s+content=["']([^"']+)["']/i) ||
@@ -1655,7 +1701,7 @@ async function extractMediaFromWeb(targetUrl: string) {
       if (docTitleMatch) title = docTitleMatch[1].trim();
     }
     if (!title) {
-      title = new URL(trimmed).hostname;
+      title = finalUrl.hostname;
     }
 
     let description = '';
@@ -1705,15 +1751,14 @@ async function extractMediaFromWeb(targetUrl: string) {
     }
 
     if (streamUrl && streamUrl.startsWith('/')) {
-      const base = new URL(trimmed);
-      streamUrl = `${base.protocol}//${base.host}${streamUrl}`;
+      streamUrl = `${finalUrl.origin}${streamUrl}`;
     }
 
     if (!streamUrl) {
       return {
         title,
-        description: description || `Extracted media from ${new URL(trimmed).hostname}`,
-        sourceUrl: trimmed,
+        description: description || `Extracted media from ${finalUrl.hostname}`,
+        sourceUrl: finalUrl.toString(),
         streamUrl: '',
         format: 'Web Container',
         thumbnail,
@@ -1725,8 +1770,8 @@ async function extractMediaFromWeb(targetUrl: string) {
 
     return {
       title,
-      description: description || `Extracted stream from ${new URL(trimmed).hostname}`,
-      sourceUrl: trimmed,
+      description: description || `Extracted stream from ${finalUrl.hostname}`,
+      sourceUrl: finalUrl.toString(),
       streamUrl,
       format: streamUrl.includes('.m3u8') ? 'HLS / m3u8' : format,
       thumbnail,
@@ -1734,6 +1779,9 @@ async function extractMediaFromWeb(targetUrl: string) {
       extractedAt: new Date().toISOString()
     };
   } catch (err: any) {
+    if (err instanceof UnsafeUrlError || err instanceof PayloadTooLargeError) {
+      throw err;
+    }
     return {
       error: err.message || 'Failed to extract stream from web address',
       sourceUrl: targetUrl
@@ -1741,16 +1789,27 @@ async function extractMediaFromWeb(targetUrl: string) {
   }
 }
 
-// Streaming Proxy to bypass anti-hotlinking, mixed-content HTTP, and CORS restrictions
-app.all('/api/proxy/hls', async (req: Request, res: Response) => {
-  // Always enable CORS so browser and TV video tags can read it
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', '*');
-  res.setHeader('Access-Control-Expose-Headers', 'Content-Length, Content-Range, Accept-Ranges');
+// Hardened Streaming Proxy (scoped CORS, public-only URL/redirect checks, strict response size cap)
+app.all('/api/proxy/hls', hlsProxyRateLimiter, async (req: Request, res: Response) => {
+  const allowedOrigin = getScopedCorsOrigin(req);
+  res.setHeader('Vary', 'Origin');
+  if (allowedOrigin) {
+    res.setHeader('Access-Control-Allow-Origin', allowedOrigin);
+    res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Range, Content-Type');
+    res.setHeader('Access-Control-Expose-Headers', 'Content-Length, Content-Range, Accept-Ranges');
+  } else if (req.headers.origin) {
+    res.status(403).send('Origin not permitted');
+    return;
+  }
 
   if (req.method === 'OPTIONS') {
-    res.status(200).end();
+    res.status(204).end();
+    return;
+  }
+
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    res.status(405).send('Method not allowed');
     return;
   }
 
@@ -1761,11 +1820,15 @@ app.all('/api/proxy/hls', async (req: Request, res: Response) => {
   }
 
   try {
-    const upstreamUrl = new URL(targetUrl);
-    const referer = (req.query.ref as string) || (upstreamUrl.hostname.includes('uprising.best') ? 'https://playdrive.vip/' : targetUrl);
+    const upstreamUrl = await assertSafePublicUrl(targetUrl);
+    let referer = upstreamUrl.hostname.includes('uprising.best') ? 'https://playdrive.vip/' : upstreamUrl.toString();
+    if (typeof req.query.ref === 'string' && req.query.ref.trim()) {
+      const validatedRef = await assertSafePublicUrl(req.query.ref);
+      referer = validatedRef.toString();
+    }
 
     const headers: Record<string, string> = {
-      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
       'Referer': referer,
       'Origin': new URL(referer).origin,
     };
@@ -1773,38 +1836,49 @@ app.all('/api/proxy/hls', async (req: Request, res: Response) => {
       headers['Range'] = req.headers.range as string;
     }
 
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 9000);
-
-    const upstreamRes = await fetch(targetUrl, {
+    const { response: upstreamRes, finalUrl: effectiveBaseUrl } = await safeFetch(upstreamUrl.toString(), {
+      method: req.method,
       headers,
-      signal: controller.signal,
-      redirect: 'follow',
+      timeoutMs: 9000,
     });
-    clearTimeout(timeout);
 
     if (!upstreamRes.ok && upstreamRes.status !== 206) {
+      try {
+        await upstreamRes.body?.cancel();
+      } catch {}
       res.status(upstreamRes.status).send(`Upstream error: ${upstreamRes.statusText}`);
       return;
     }
 
-    // Determine the effective base URL after redirects
-    const effectiveBaseUrl = new URL(upstreamRes.url || targetUrl);
+    if (req.method === 'HEAD') {
+      if (upstreamRes.headers.get('content-length')) {
+        res.setHeader('Content-Length', upstreamRes.headers.get('content-length')!);
+      }
+      if (upstreamRes.headers.get('accept-ranges')) {
+        res.setHeader('Accept-Ranges', upstreamRes.headers.get('accept-ranges')!);
+      }
+      if (upstreamRes.headers.get('content-type')) {
+        res.setHeader('Content-Type', upstreamRes.headers.get('content-type')!);
+      }
+      res.status(upstreamRes.status).end();
+      return;
+    }
 
-    // Check if body is an HLS playlist by looking for #EXTM3U magic header
-    const arrayBuffer = await upstreamRes.arrayBuffer();
-    const buf = Buffer.from(arrayBuffer);
+    const upstreamType = (upstreamRes.headers.get('content-type') || '').toLowerCase();
+    const looksLikePlaylist =
+      upstreamType.includes('mpegurl') || effectiveBaseUrl.pathname.toLowerCase().endsWith('.m3u8');
+    const sizeCap = looksLikePlaylist ? MAX_PLAYLIST_BYTES : MAX_MEDIA_SEGMENT_BYTES;
+
+    const buf = await readResponseWithCap(upstreamRes, sizeCap);
     const isPlaylist = buf.subarray(0, 10).toString('ascii').includes('#EXTM3U');
 
     if (isPlaylist) {
       const text = buf.toString('utf-8');
-      // Rewrite all sub-playlists, audio tracks, init segments, keys, and chunk paths to route back through /api/proxy/hls
       const lines = text.split('\n');
       const rewrittenLines = lines.map(line => {
         const trimmed = line.trim();
         if (!trimmed) return line;
 
-        // Rewrite #EXT-X-MEDIA, #EXT-X-MAP, or #EXT-X-KEY URI="..."
         if (trimmed.startsWith('#EXT-X-MEDIA') || trimmed.startsWith('#EXT-X-MAP') || trimmed.startsWith('#EXT-X-KEY')) {
           return line.replace(/URI=["']([^"']+)["']/g, (_, uri) => {
             const absUri = new URL(uri, effectiveBaseUrl).href;
@@ -1812,7 +1886,6 @@ app.all('/api/proxy/hls', async (req: Request, res: Response) => {
           });
         }
 
-        // Rewrite non-comment URL lines
         if (!trimmed.startsWith('#')) {
           const absUri = new URL(trimmed, effectiveBaseUrl).href;
           return `/api/proxy/hls?url=${encodeURIComponent(absUri)}&ref=${encodeURIComponent(referer)}`;
@@ -1827,7 +1900,6 @@ app.all('/api/proxy/hls', async (req: Request, res: Response) => {
       return;
     }
 
-    // Media segment / Binary stream
     if (upstreamRes.headers.get('content-range')) {
       res.setHeader('Content-Range', upstreamRes.headers.get('content-range')!);
     }
@@ -1839,58 +1911,68 @@ app.all('/api/proxy/hls', async (req: Request, res: Response) => {
     }
 
     res.status(upstreamRes.status);
-    const upstreamType = upstreamRes.headers.get('content-type');
-    const mimeType = (upstreamType && !upstreamType.includes('text/html'))
-      ? upstreamType
+    const rawUpstreamType = upstreamRes.headers.get('content-type');
+    const mimeType = (rawUpstreamType && !rawUpstreamType.includes('text/html'))
+      ? rawUpstreamType
       : targetUrl.endsWith('.m4s') || targetUrl.includes('.m4s') || targetUrl.endsWith('.mp4')
       ? 'video/mp4'
       : targetUrl.endsWith('.aac') || targetUrl.includes('.aac')
       ? 'audio/aac'
-      : targetUrl.endsWith('.vtt') || targetUrl.includes('.vtt') 
-      ? 'text/vtt' 
+      : targetUrl.endsWith('.vtt') || targetUrl.includes('.vtt')
+      ? 'text/vtt'
       : 'video/mp2t';
 
     res.setHeader('Content-Type', mimeType);
     res.setHeader('Cache-Control', 'public, max-age=86400');
     res.send(buf);
   } catch (err: any) {
+    if (err instanceof UnsafeUrlError || err instanceof PayloadTooLargeError) {
+      res.status(err.statusCode).send(err.message);
+      return;
+    }
     console.error('HLS proxy error:', err.message);
     if (!res.headersSent) {
-      res.status(502).send(`HLS Gateway Error: ${err.message}`);
+      res.status(502).send('Stream proxy request failed');
     }
   }
 });
 
-// API Routes
-app.get('/api/curated-channels', (req: Request, res: Response) => {
-  res.json({
-    success: true,
-    channels: CURATED_TV_FEEDS
-  });
-});
-
-app.post('/api/extract', async (req: Request, res: Response) => {
-  const { url } = req.body;
-  if (!url || typeof url !== 'string') {
-    res.status(400).json({ error: 'URL parameter is required' });
-    return;
+// Web Stream Extractor API
+app.post('/api/extract', scrapeRateLimiter, async (req: Request, res: Response) => {
+  try {
+    const { url } = req.body;
+    if (!url || typeof url !== 'string') {
+      res.status(400).json({ success: false, error: 'URL parameter is required' });
+      return;
+    }
+    const result = await extractMediaFromWeb(url);
+    res.json({
+      success: !('error' in result && result.error),
+      data: result
+    });
+  } catch (err: any) {
+    const status = err instanceof UnsafeUrlError || err instanceof PayloadTooLargeError ? err.statusCode : 400;
+    res.status(status).json({
+      success: false,
+      error: err.message || 'Blocked or invalid stream URL'
+    });
   }
-  const result = await extractMediaFromWeb(url);
-  res.json({
-    success: !result.error,
-    data: result
-  });
 });
 
-// Remote TV Pairing & Phone Companion API
-app.post('/api/remote/create-session', (req: Request, res: Response) => {
+// Authenticated Remote TV Pairing & Phone Companion API
+app.post('/api/remote/create-session', pairingRateLimiter, (_req: Request, res: Response) => {
   let code = '';
   do {
-    code = Math.floor(1000 + Math.random() * 9000).toString();
+    code = generatePairingCode(6);
   } while (remoteSessions.has(code));
+
+  const tvToken = generateSecureToken(24);
+  const phoneToken = generateSecureToken(24);
 
   const session: RemoteSession = {
     code,
+    tvToken,
+    phoneToken,
     createdAt: Date.now(),
     lastSeen: Date.now(),
     queue: [],
@@ -1898,36 +1980,85 @@ app.post('/api/remote/create-session', (req: Request, res: Response) => {
   };
 
   remoteSessions.set(code, session);
-  res.json({ success: true, code });
+  res.json({ success: true, code, tvToken, phoneToken });
+});
+
+// Manual code pairing handshake with brute-force lockout protection
+app.post('/api/remote/session/:code/join', pairingRateLimiter, (req: Request, res: Response) => {
+  const clientIp = getClientIp(req);
+  const now = Date.now();
+  const lock = joinLockouts.get(clientIp);
+  if (lock && lock.lockedUntil > now) {
+    const retrySec = Math.ceil((lock.lockedUntil - now) / 1000);
+    res.setHeader('Retry-After', String(retrySec));
+    res.status(429).json({ success: false, error: 'Too many failed pairing attempts. Please try again later.' });
+    return;
+  }
+
+  const code = String(req.params.code || '').toUpperCase().trim();
+  const session = remoteSessions.get(code);
+  if (!session) {
+    const nextAttempts = (lock?.attempts || 0) + 1;
+    const lockedUntil = nextAttempts >= 5 ? now + 10 * 60 * 1000 : 0;
+    joinLockouts.set(clientIp, { attempts: nextAttempts, lockedUntil });
+    res.status(404).json({ success: false, error: 'Pairing code not found or expired' });
+    return;
+  }
+
+  joinLockouts.delete(clientIp);
+  session.lastSeen = now;
+  res.json({
+    success: true,
+    code: session.code,
+    phoneToken: session.phoneToken,
+    nowPlaying: session.nowPlaying
+  });
 });
 
 app.get('/api/remote/session/:code', (req: Request, res: Response) => {
-  const { code } = req.params;
+  const code = String(req.params.code || '').toUpperCase().trim();
   const session = remoteSessions.get(code);
   if (!session) {
     res.status(404).json({ error: 'TV Session not found or expired' });
     return;
   }
 
-  session.lastSeen = Date.now();
+  const token = extractBearerToken(req);
   const isTV = req.query.role === 'tv';
-  const actions = [...session.queue];
 
   if (isTV) {
+    if (!safeEqual(token, session.tvToken)) {
+      res.status(401).json({ error: 'Unauthorized TV session token' });
+      return;
+    }
+    session.lastSeen = Date.now();
+    const actions = [...session.queue];
     session.queue = [];
+    res.json({
+      success: true,
+      code: session.code,
+      actions,
+      nowPlaying: session.nowPlaying
+    });
+    return;
   }
 
+  if (!safeEqual(token, session.phoneToken) && !safeEqual(token, session.tvToken)) {
+    res.status(401).json({ error: 'Unauthorized pairing token' });
+    return;
+  }
+
+  session.lastSeen = Date.now();
   res.json({
     success: true,
     code: session.code,
-    actions,
     nowPlaying: session.nowPlaying
   });
 });
 
-app.post('/api/remote/session/:code/send', (req: Request, res: Response) => {
-  const { code } = req.params;
-  const { action, payload } = req.body;
+app.post('/api/remote/session/:code/send', async (req: Request, res: Response) => {
+  const code = String(req.params.code || '').toUpperCase().trim();
+  const { action, payload } = req.body || {};
   const session = remoteSessions.get(code);
 
   if (!session) {
@@ -1935,18 +2066,53 @@ app.post('/api/remote/session/:code/send', (req: Request, res: Response) => {
     return;
   }
 
+  const token = extractBearerToken(req);
+  if (!safeEqual(token, session.phoneToken)) {
+    res.status(401).json({ error: 'Unauthorized remote token' });
+    return;
+  }
+
+  if (typeof action !== 'string' || !ALLOWED_REMOTE_ACTIONS.has(action)) {
+    res.status(400).json({ error: 'Unsupported remote action' });
+    return;
+  }
+
+  if (action === 'play_stream') {
+    const streamUrl = typeof payload?.streamUrl === 'string' ? payload.streamUrl.trim() : '';
+    if (!streamUrl) {
+      res.status(400).json({ error: 'Valid streamUrl is required' });
+      return;
+    }
+    try {
+      if (streamUrl.startsWith('/api/proxy/hls?')) {
+        const parsedLocal = new URL(streamUrl, 'http://localhost');
+        const proxiedTarget = parsedLocal.searchParams.get('url') || '';
+        await assertSafePublicUrl(proxiedTarget);
+      } else {
+        await assertSafePublicUrl(streamUrl);
+      }
+    } catch (err: any) {
+      res.status(403).json({ error: err.message || 'Blocked stream URL' });
+      return;
+    }
+  }
+
   session.lastSeen = Date.now();
   const actionItem = {
-    id: Math.random().toString(36).substring(2, 9),
+    id: generateSecureToken(6),
     action,
     payload,
     timestamp: Date.now()
   };
 
+  if (session.queue.length >= MAX_REMOTE_QUEUE) {
+    session.queue.shift();
+  }
   session.queue.push(actionItem);
+
   if (action === 'play_stream' && payload?.streamUrl) {
     session.nowPlaying = {
-      title: payload.title || 'Playing from Web',
+      title: typeof payload.title === 'string' ? payload.title.slice(0, 140) : 'Playing from Phone',
       url: payload.streamUrl,
       isPlaying: true
     };
@@ -1956,13 +2122,26 @@ app.post('/api/remote/session/:code/send', (req: Request, res: Response) => {
 });
 
 app.post('/api/remote/session/:code/status', (req: Request, res: Response) => {
-  const { code } = req.params;
-  const { nowPlaying } = req.body;
+  const code = String(req.params.code || '').toUpperCase().trim();
+  const { nowPlaying } = req.body || {};
   const session = remoteSessions.get(code);
-  if (session) {
-    session.nowPlaying = nowPlaying;
+  if (!session) {
+    res.status(404).json({ error: 'TV Session not found' });
+    return;
   }
+  const token = extractBearerToken(req);
+  if (!safeEqual(token, session.tvToken)) {
+    res.status(401).json({ error: 'Unauthorized TV session token' });
+    return;
+  }
+  session.lastSeen = Date.now();
+  session.nowPlaying = nowPlaying ?? null;
   res.json({ success: true });
+});
+
+// Explicit JSON 404 for unknown API routes (never fall through to SPA HTML)
+app.all('/api/*', (_req: Request, res: Response) => {
+  res.status(404).json({ success: false, error: 'API endpoint not found' });
 });
 
 // Production vs Development Setup
@@ -1975,14 +2154,14 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    app.use(express.static(path.resolve(__dirname, 'dist')));
-    app.get('*', (req: Request, res: Response) => {
-      res.sendFile(path.resolve(__dirname, 'dist', 'index.html'));
+    app.use(express.static(distDir));
+    app.get('*', (_req: Request, res: Response) => {
+      res.sendFile(path.join(distDir, 'index.html'));
     });
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`SnapTV Server running on port ${PORT} (isProduction=${isProduction})`);
+    console.log(`SnapTV Server running on port ${PORT} (mode=${isProduction ? 'production' : 'development'})`);
   });
 }
 

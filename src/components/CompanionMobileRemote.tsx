@@ -21,24 +21,73 @@ import {
 
 interface CompanionMobileRemoteProps {
   pairingCode: string;
+  initialToken?: string | null;
   onExitCompanion?: () => void;
 }
 
 export const CompanionMobileRemote: React.FC<CompanionMobileRemoteProps> = ({
   pairingCode,
+  initialToken,
   onExitCompanion,
 }) => {
+  const [phoneToken, setPhoneToken] = useState<string | null>(initialToken || null);
+  const [authError, setAuthError] = useState<string | null>(null);
   const [targetUrl, setTargetUrl] = useState('');
   const [isSending, setIsSending] = useState(false);
   const [sendSuccess, setSendSuccess] = useState(false);
+  const [sendError, setSendError] = useState<string | null>(null);
   const [nowPlaying, setNowPlaying] = useState<{ title: string; isPlaying: boolean } | null>(null);
 
-  // Poll status from TV session
+  // If opened with ?pair=CODE without a pre-issued token, exchange the code via /join
   useEffect(() => {
+    if (initialToken) {
+      setPhoneToken(initialToken);
+      setAuthError(null);
+      return;
+    }
+
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await fetch(`/api/remote/session/${encodeURIComponent(pairingCode)}/join`, {
+          method: 'POST',
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!cancelled) {
+          if (res.ok && data.success && data.phoneToken) {
+            setPhoneToken(data.phoneToken);
+            setAuthError(null);
+          } else {
+            setAuthError(data.error || 'Unable to pair with TV. Rescan the QR code on your TV screen.');
+          }
+        }
+      } catch {
+        if (!cancelled) {
+          setAuthError('Unable to reach TV server. Check that both devices are connected.');
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [pairingCode, initialToken]);
+
+  // Poll status from TV session with Bearer token
+  useEffect(() => {
+    if (!phoneToken) return;
     let mounted = true;
     const interval = setInterval(async () => {
       try {
-        const res = await fetch(`/api/remote/session/${pairingCode}?role=phone`);
+        const res = await fetch(`/api/remote/session/${encodeURIComponent(pairingCode)}?role=phone`, {
+          headers: { Authorization: `Bearer ${phoneToken}` },
+        });
+        if (res.status === 401 || res.status === 404) {
+          if (mounted) {
+            setAuthError('Pairing session expired. Rescan the QR code on your TV.');
+          }
+          return;
+        }
         if (res.ok) {
           const data = await res.json();
           if (mounted && data.nowPlaying) {
@@ -46,7 +95,7 @@ export const CompanionMobileRemote: React.FC<CompanionMobileRemoteProps> = ({
           }
         }
       } catch {
-        // Ignore poll failures
+        // Ignore transient poll failures
       }
     }, 2000);
 
@@ -54,63 +103,79 @@ export const CompanionMobileRemote: React.FC<CompanionMobileRemoteProps> = ({
       mounted = false;
       clearInterval(interval);
     };
-  }, [pairingCode]);
+  }, [pairingCode, phoneToken]);
 
-  const sendAction = async (action: string, payload?: any) => {
+  const sendAction = async (action: string, payload?: any): Promise<boolean> => {
+    if (!phoneToken) {
+      setSendError('Waiting for TV pairing authorization...');
+      return false;
+    }
     try {
-      await fetch(`/api/remote/session/${pairingCode}/send`, {
+      const res = await fetch(`/api/remote/session/${encodeURIComponent(pairingCode)}/send`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${phoneToken}`,
+        },
         body: JSON.stringify({ action, payload }),
       });
-    } catch (err) {
-      console.error('Failed to send remote command:', err);
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        if (res.status === 401 || res.status === 404) {
+          setAuthError(errData.error || 'Session expired. Rescan the QR code on your TV.');
+        } else {
+          setSendError(errData.error || 'Command was rejected by the TV.');
+        }
+        return false;
+      }
+      return true;
+    } catch {
+      setSendError('Could not reach TV server.');
+      return false;
     }
   };
 
   const handleSendUrl = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!targetUrl.trim()) return;
+    const trimmed = targetUrl.trim();
+    if (!trimmed) return;
 
     setIsSending(true);
     setSendSuccess(false);
+    setSendError(null);
 
     try {
-      // First extract the stream if it's a website
       const extRes = await fetch('/api/extract', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ url: targetUrl.trim() }),
+        body: JSON.stringify({ url: trimmed }),
       });
-      const extData = await extRes.json();
+      const extData = await extRes.json().catch(() => ({}));
 
-      const streamUrl = extData.data?.streamUrl || targetUrl.trim();
+      if (!extRes.ok) {
+        setSendError(extData.error || 'That URL could not be extracted or is not permitted.');
+        return;
+      }
+
+      const streamUrl = extData.data?.streamUrl || trimmed;
       const title = extData.data?.title || 'Web Stream sent from Phone';
 
-      await sendAction('play_stream', {
+      const sent = await sendAction('play_stream', {
         streamUrl,
         title,
-        sourceUrl: targetUrl.trim(),
+        sourceUrl: trimmed,
         format: extData.data?.format || 'Web Stream',
         resolution: extData.data?.resolution || '1080p',
         category: 'Phone Cast',
       });
 
-      setSendSuccess(true);
-      setTargetUrl('');
-      setTimeout(() => setSendSuccess(false), 3500);
+      if (sent) {
+        setSendSuccess(true);
+        setTargetUrl('');
+        setTimeout(() => setSendSuccess(false), 3500);
+      }
     } catch {
-      // Direct stream fallback
-      await sendAction('play_stream', {
-        streamUrl: targetUrl.trim(),
-        title: 'Direct Link from Phone',
-        sourceUrl: targetUrl.trim(),
-        format: 'Web Stream',
-        category: 'Phone Cast',
-      });
-      setSendSuccess(true);
-      setTargetUrl('');
-      setTimeout(() => setSendSuccess(false), 3500);
+      setSendError('Network error while sending link to TV.');
     } finally {
       setIsSending(false);
     }
@@ -126,7 +191,9 @@ export const CompanionMobileRemote: React.FC<CompanionMobileRemoteProps> = ({
           </div>
           <div>
             <h1 className="text-sm font-bold text-white leading-tight">SnapTV Remote</h1>
-            <p className="text-[11px] text-slate-400">Connected to TV #{pairingCode}</p>
+            <p className="text-[11px] text-slate-400">
+              {authError ? 'Disconnected' : phoneToken ? `Connected to TV #${pairingCode}` : `Pairing with TV #${pairingCode}...`}
+            </p>
           </div>
         </div>
 
@@ -140,6 +207,12 @@ export const CompanionMobileRemote: React.FC<CompanionMobileRemoteProps> = ({
           </button>
         )}
       </div>
+
+      {authError && (
+        <div className="mt-4 p-3 rounded-xl bg-red-950/60 border border-red-800 text-xs text-red-200">
+          {authError}
+        </div>
+      )}
 
       {/* Now Playing Banner */}
       {nowPlaying && (
@@ -172,7 +245,7 @@ export const CompanionMobileRemote: React.FC<CompanionMobileRemoteProps> = ({
           />
           <button
             type="submit"
-            disabled={isSending || !targetUrl.trim()}
+            disabled={isSending || !targetUrl.trim() || !phoneToken}
             className="px-4 py-2 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white rounded-xl text-xs font-semibold flex items-center gap-1 shrink-0"
           >
             {isSending ? 'Sending...' : <Send className="w-3.5 h-3.5" />}
@@ -183,6 +256,12 @@ export const CompanionMobileRemote: React.FC<CompanionMobileRemoteProps> = ({
           <div className="text-xs text-emerald-400 flex items-center gap-1">
             <CheckCircle2 className="w-3.5 h-3.5" />
             <span>Sent! Playing on TV right now.</span>
+          </div>
+        )}
+
+        {sendError && (
+          <div className="text-xs text-red-400">
+            {sendError}
           </div>
         )}
       </div>

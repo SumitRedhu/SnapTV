@@ -41,15 +41,17 @@ export const ProviderAndMirrorModal: React.FC<ProviderAndMirrorModalProps> = ({
 
   const fetchMirrors = async () => {
     setIsLoadingMirrors(true);
-    setFeedbackMsg(null);
     try {
       const res = await fetch('/api/hdhub/mirrors');
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}`);
+      }
       const data = await res.json();
       if (data.success && data.mirrors) {
         setMirrors(data.mirrors);
       }
     } catch {
-      // Ignore
+      setFeedbackMsg('Unable to refresh mirror status. Check network connection.');
     } finally {
       setIsLoadingMirrors(false);
     }
@@ -58,6 +60,7 @@ export const ProviderAndMirrorModal: React.FC<ProviderAndMirrorModalProps> = ({
   useEffect(() => {
     if (isOpen) {
       setCustomInput(currentDomain);
+      setFeedbackMsg(null);
       fetchMirrors();
     }
   }, [isOpen, currentDomain]);
@@ -70,7 +73,11 @@ export const ProviderAndMirrorModal: React.FC<ProviderAndMirrorModalProps> = ({
     setFeedbackMsg(null);
     try {
       const res = await fetch('/api/hdhub/auto-detect', { method: 'POST' });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setFeedbackMsg(data.error || 'Mirror auto-detection failed.');
+        return;
+      }
       if (data.success && data.activeMirror) {
         onDomainChange(data.activeMirror);
         setCustomInput(data.activeMirror);
@@ -88,18 +95,25 @@ export const ProviderAndMirrorModal: React.FC<ProviderAndMirrorModalProps> = ({
 
   const handleSelectMirror = async (domain: string) => {
     playSelectSound();
+    setFeedbackMsg(null);
     try {
-      await fetch('/api/hdhub/set-domain', {
+      const res = await fetch('/api/hdhub/set-domain', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ domain }),
       });
-      onDomainChange(domain);
-      setCustomInput(domain);
-      setFeedbackMsg(`Switched active mirror to ${domain}`);
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.success) {
+        setFeedbackMsg(data.error || 'Mirror domain rejected. Use an official https:// HDHub4u mirror.');
+        return;
+      }
+      const normalized = data.domain || domain;
+      onDomainChange(normalized);
+      setCustomInput(normalized);
+      setFeedbackMsg(`Switched active mirror to ${normalized}`);
       await fetchMirrors();
     } catch {
-      onDomainChange(domain);
+      setFeedbackMsg('Unable to update mirror domain. Check server connection.');
     }
   };
 

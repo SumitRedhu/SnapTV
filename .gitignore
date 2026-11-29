@@ -7,3 +7,13 @@ coverage/
 .env*
 !.env.example
 .aistudio/
+
+# Android & Gradle generated files
+.gradle/
+local.properties
+debug.keystore*
+*.jks
+app/build/
+.build-outputs/
+release-output/
+app/src/main/assets/web/

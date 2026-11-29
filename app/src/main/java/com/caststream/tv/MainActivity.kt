@@ -8,6 +8,7 @@ import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Bitmap
+import android.net.Uri
 import android.os.Bundle
 import android.view.KeyEvent
 import android.view.View
@@ -24,6 +25,14 @@ import android.widget.EditText
 import android.widget.ProgressBar
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
+import androidx.webkit.WebViewAssetLoader
+import java.io.ByteArrayInputStream
+import java.net.HttpURLConnection
+import java.net.Inet4Address
+import java.net.Inet6Address
+import java.net.InetAddress
+import java.net.URL
+import java.nio.charset.StandardCharsets
 
 class MainActivity : AppCompatActivity() {
 
@@ -38,12 +47,33 @@ class MainActivity : AppCompatActivity() {
     private lateinit var loadingIndicator: ProgressBar
 
     private lateinit var prefs: SharedPreferences
+    private lateinit var assetLoader: WebViewAssetLoader
 
     companion object {
         private const val PREFS_NAME = "snaptv_settings"
         private const val KEY_SERVER_URL = "saved_server_url"
-        // Default bundled offline asset path
-        private const val LOCAL_ASSET_URL = "file:///android_asset/web/index.html"
+        private const val LOCAL_ORIGIN = "https://appassets.androidplatform.net"
+        private const val LOCAL_ASSET_URL = "$LOCAL_ORIGIN/assets/web/index.html"
+        private const val MAX_REDIRECTS = 5
+        private const val MAX_PLAYLIST_BYTES = 2 * 1024 * 1024
+
+        private val BLOCKED_AD_DOMAINS = setOf(
+            "doubleclick.net",
+            "googlesyndication.com",
+            "googleadservices.com",
+            "popcash.net",
+            "popads.net",
+            "adsterra.com",
+            "exoclick.com",
+            "propellerads.com",
+            "onclickalgo.com",
+            "clickadu.com",
+            "hilltopads.net",
+            "juicyads.com",
+            "trafficjunky.net",
+            "adskeeper.com",
+            "mgid.com"
+        )
     }
 
     private var currentTargetUrl: String = ""
@@ -53,32 +83,31 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        // Keep TV screen awake during video streaming
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
-        // Detect if running on Android TV / Google TV or Phone / Tablet
         val uiModeManager = getSystemService(UI_MODE_SERVICE) as? UiModeManager
         isTvDevice = uiModeManager?.currentModeType == Configuration.UI_MODE_TYPE_TELEVISION ||
-                packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK)
+            packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK)
 
         if (isTvDevice) {
-            // Android TV: Enforce 16:9 widescreen landscape and hide system bars
             requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            @Suppress("DEPRECATION")
             window.decorView.systemUiVisibility = (
                 View.SYSTEM_UI_FLAG_FULLSCREEN
                     or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
                     or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
-            )
+                )
         } else {
-            // Phones & Tablets: Allow natural orientation changes (portrait & landscape)
             requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_USER
         }
 
         setContentView(R.layout.activity_main)
 
         prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        assetLoader = WebViewAssetLoader.Builder()
+            .addPathHandler("/assets/", WebViewAssetLoader.AssetsPathHandler(this))
+            .build()
 
-        // Bind layout views
         webView = findViewById(R.id.webView)
         errorLayout = findViewById(R.id.errorLayout)
         tvErrorTitle = findViewById(R.id.tvErrorTitle)
@@ -92,9 +121,15 @@ class MainActivity : AppCompatActivity() {
         configureWebView()
         setupErrorOverlayListeners()
 
-        // Always default to local bundled native UI so the app runs out-of-the-box with zero configuration
+        // Default to bundled WebViewAssetLoader HTTPS origin so the app runs out-of-the-box securely
         val savedUrl = prefs.getString(KEY_SERVER_URL, null)
-        currentTargetUrl = if (!savedUrl.isNullOrBlank() && !savedUrl.contains("ais-pre-") && !savedUrl.contains("ais-dev-")) {
+        currentTargetUrl = if (
+            !savedUrl.isNullOrBlank() &&
+            !savedUrl.startsWith("file://") &&
+            !savedUrl.contains("ais-pre-") &&
+            !savedUrl.contains("ais-dev-") &&
+            (savedUrl.startsWith("https://") || savedUrl.startsWith("http://"))
+        ) {
             savedUrl
         } else {
             LOCAL_ASSET_URL
@@ -102,34 +137,245 @@ class MainActivity : AppCompatActivity() {
         loadServerUrl(currentTargetUrl)
     }
 
+    private fun isPrivateOrReservedAddress(address: InetAddress): Boolean {
+        if (
+            address.isAnyLocalAddress ||
+            address.isLoopbackAddress ||
+            address.isLinkLocalAddress ||
+            address.isSiteLocalAddress ||
+            address.isMulticastAddress
+        ) {
+            return true
+        }
+
+        val bytes = address.address
+        if (address is Inet4Address && bytes.size == 4) {
+            val b0 = bytes[0].toInt() and 0xFF
+            val b1 = bytes[1].toInt() and 0xFF
+            // 0.0.0.0/8, 100.64.0.0/10 (CGNAT), 192.0.0.0/24, 198.18.0.0/15, 240.0.0.0/4
+            if (b0 == 0) return true
+            if (b0 == 100 && b1 in 64..127) return true
+            if (b0 == 198 && (b1 == 18 || b1 == 19)) return true
+            if (b0 >= 240) return true
+        } else if (address is Inet6Address && bytes.size == 16) {
+            val b0 = bytes[0].toInt() and 0xFF
+            // fc00::/7 Unique Local Addresses
+            if ((b0 and 0xFE) == 0xFC) return true
+        }
+        return false
+    }
+
+    private fun isSafePublicHttpUrl(rawUrl: String): Boolean {
+        return try {
+            val uri = Uri.parse(rawUrl)
+            val scheme = uri.scheme?.lowercase() ?: return false
+            if (scheme != "http" && scheme != "https") return false
+            if (!uri.userInfo.isNullOrEmpty()) return false
+            val host = uri.host?.lowercase() ?: return false
+            if (host == "localhost" || host.endsWith(".local") || host.endsWith(".internal")) {
+                return false
+            }
+            val addresses = InetAddress.getAllByName(host)
+            if (addresses.isEmpty()) return false
+            addresses.none { isPrivateOrReservedAddress(it) }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun isBlockedAdHost(host: String?): Boolean {
+        val normalized = host?.lowercase()?.trim() ?: return false
+        return BLOCKED_AD_DOMAINS.any { domain ->
+            normalized == domain || normalized.endsWith(".$domain")
+        }
+    }
+
+    private fun openSafeConnection(initialUrl: String, rangeHeader: String?): Pair<HttpURLConnection, URL>? {
+        var currentUrl = initialUrl
+        for (hop in 0..MAX_REDIRECTS) {
+            if (!isSafePublicHttpUrl(currentUrl)) return null
+            val urlObj = URL(currentUrl)
+            val conn = (urlObj.openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 10000
+                readTimeout = 15000
+                instanceFollowRedirects = false
+                setRequestProperty(
+                    "User-Agent",
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+                )
+                setRequestProperty("Accept", "*/*")
+                if (!rangeHeader.isNullOrBlank()) {
+                    setRequestProperty("Range", rangeHeader)
+                }
+            }
+
+            val code = conn.responseCode
+            if (code in listOf(301, 302, 303, 307, 308)) {
+                val location = conn.getHeaderField("Location")
+                conn.disconnect()
+                if (location.isNullOrBlank()) return null
+                currentUrl = URL(urlObj, location).toString()
+                continue
+            }
+            return Pair(conn, urlObj)
+        }
+        return null
+    }
+
+    private fun rewriteM3u8Playlist(playlistText: String, baseUrl: URL): String {
+        val uriAttrRegex = Regex("""URI="([^"]+)"""")
+        return playlistText.lines().joinToString("\n") { rawLine ->
+            val trimmed = rawLine.trim()
+            if (trimmed.isEmpty()) {
+                rawLine
+            } else if (trimmed.startsWith("#")) {
+                uriAttrRegex.replace(rawLine) { match ->
+                    val innerUri = match.groupValues[1]
+                    try {
+                        val resolved = URL(baseUrl, innerUri).toString()
+                        """URI="$LOCAL_ORIGIN/api/proxy/hls?url=${Uri.encode(resolved)}""""
+                    } catch (_: Exception) {
+                        match.value
+                    }
+                }
+            } else {
+                try {
+                    val resolved = URL(baseUrl, trimmed).toString()
+                    "$LOCAL_ORIGIN/api/proxy/hls?url=${Uri.encode(resolved)}"
+                } catch (_: Exception) {
+                    rawLine
+                }
+            }
+        }
+    }
+
+    private fun handleNativeHlsProxy(request: WebResourceRequest): WebResourceResponse {
+        val targetUrl = request.url.getQueryParameter("url")
+        val corsHeaders = mutableMapOf(
+            "Access-Control-Allow-Origin" to LOCAL_ORIGIN,
+            "Access-Control-Allow-Methods" to "GET, HEAD, OPTIONS",
+            "Access-Control-Allow-Headers" to "Range, Content-Type",
+            "Access-Control-Expose-Headers" to "Content-Length, Content-Range, Accept-Ranges",
+            "Vary" to "Origin"
+        )
+
+        if (targetUrl.isNullOrBlank() || !isSafePublicHttpUrl(targetUrl)) {
+            return WebResourceResponse(
+                "application/json",
+                "UTF-8",
+                403,
+                "Forbidden",
+                corsHeaders,
+                ByteArrayInputStream("""{"error":"Blocked stream address"}""".toByteArray(StandardCharsets.UTF_8))
+            )
+        }
+
+        return try {
+            val rangeHeader = request.requestHeaders?.get("Range") ?: request.requestHeaders?.get("range")
+            val result = openSafeConnection(targetUrl, rangeHeader)
+                ?: return WebResourceResponse(
+                    "application/json",
+                    "UTF-8",
+                    403,
+                    "Forbidden",
+                    corsHeaders,
+                    ByteArrayInputStream("""{"error":"Blocked redirect target"}""".toByteArray(StandardCharsets.UTF_8))
+                )
+
+            val (connection, finalUrl) = result
+            val statusCode = connection.responseCode
+            val statusReason = connection.responseMessage?.takeIf { it.isNotBlank() } ?: if (statusCode == 206) "Partial Content" else "OK"
+
+            connection.getHeaderField("Content-Range")?.let { corsHeaders["Content-Range"] = it }
+            connection.getHeaderField("Accept-Ranges")?.let { corsHeaders["Accept-Ranges"] = it }
+            connection.getHeaderField("Content-Length")?.let { corsHeaders["Content-Length"] = it }
+
+            if (statusCode >= 400) {
+                val errStream = connection.errorStream ?: ByteArrayInputStream(ByteArray(0))
+                return WebResourceResponse("text/plain", "UTF-8", statusCode, statusReason, corsHeaders, errStream)
+            }
+
+            val rawContentType = connection.contentType ?: if (finalUrl.path.contains(".m3u8", ignoreCase = true)) {
+                "application/vnd.apple.mpegurl"
+            } else {
+                "video/MP2T"
+            }
+            val mimeType = rawContentType.split(";")[0].trim()
+            val isPlaylist = mimeType.contains("mpegurl", ignoreCase = true) ||
+                finalUrl.path.endsWith(".m3u8", ignoreCase = true)
+
+            if (isPlaylist) {
+                val rawBytes = connection.inputStream.use { input ->
+                    val buffer = ByteArray(8192)
+                    val out = java.io.ByteArrayOutputStream()
+                    var total = 0
+                    while (true) {
+                        val read = input.read(buffer)
+                        if (read == -1) break
+                        total += read
+                        if (total > MAX_PLAYLIST_BYTES) break
+                        out.write(buffer, 0, read)
+                    }
+                    out.toByteArray()
+                }
+                connection.disconnect()
+                val rewritten = rewriteM3u8Playlist(String(rawBytes, StandardCharsets.UTF_8), finalUrl)
+                val outBytes = rewritten.toByteArray(StandardCharsets.UTF_8)
+                corsHeaders["Content-Length"] = outBytes.size.toString()
+                return WebResourceResponse(
+                    "application/vnd.apple.mpegurl",
+                    "UTF-8",
+                    200,
+                    "OK",
+                    corsHeaders,
+                    ByteArrayInputStream(outBytes)
+                )
+            }
+
+            WebResourceResponse(
+                mimeType,
+                null,
+                statusCode,
+                statusReason,
+                corsHeaders,
+                connection.inputStream
+            )
+        } catch (e: Exception) {
+            WebResourceResponse(
+                "application/json",
+                "UTF-8",
+                502,
+                "Bad Gateway",
+                corsHeaders,
+                ByteArrayInputStream("""{"error":"Stream proxy request failed"}""".toByteArray(StandardCharsets.UTF_8))
+            )
+        }
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
     private fun configureWebView() {
         val settings: WebSettings = webView.settings
 
-        // HTML5, DOM Storage, and Modern JS features
         settings.javaScriptEnabled = true
         settings.domStorageEnabled = true
-        settings.databaseEnabled = true
         settings.useWideViewPort = true
         settings.loadWithOverviewMode = true
 
-        // Enable local asset file loading
-        settings.allowFileAccess = true
-        settings.allowContentAccess = true
-        settings.allowFileAccessFromFileURLs = true
-        settings.allowUniversalAccessFromFileURLs = true
+        // Lock down file:// access; bundled assets are served securely via WebViewAssetLoader HTTPS origin
+        settings.allowFileAccess = false
+        settings.allowContentAccess = false
+        @Suppress("DEPRECATION")
+        settings.allowFileAccessFromFileURLs = false
+        @Suppress("DEPRECATION")
+        settings.allowUniversalAccessFromFileURLs = false
 
-        // Allow instant video playback without requiring a mouse click
         settings.mediaPlaybackRequiresUserGesture = false
-
-        // Disallow ad popups from opening rogue new windows
         settings.javaScriptCanOpenWindowsAutomatically = false
         settings.setSupportMultipleWindows(false)
 
-        // Hardware acceleration for smooth 60fps streaming
         webView.setLayerType(View.LAYER_TYPE_HARDWARE, null)
 
-        // Dynamic User-Agent
         val defaultUserAgent = settings.userAgentString
         val deviceTag = if (isTvDevice) "SnapTV/1.0 (Android TV; Leanback)" else "SnapTV/1.0 (Android Mobile)"
         settings.userAgentString = "$defaultUserAgent $deviceTag"
@@ -145,95 +391,46 @@ class MainActivity : AppCompatActivity() {
                 loadingIndicator.visibility = View.GONE
             }
 
-            // Native Serverless Proxy & Stream Interceptor (Bypasses CORS natively on Android)
             override fun shouldInterceptRequest(
                 view: WebView?,
                 request: WebResourceRequest?
             ): WebResourceResponse? {
-                val url = request?.url ?: return super.shouldInterceptRequest(view, request)
-                val path = url.path ?: ""
+                if (request == null) return super.shouldInterceptRequest(view, null)
+                val uri = request.url
 
-                // Intercept stream proxy requests (/api/proxy or /api/proxy/hls)
-                if (path.contains("/api/proxy")) {
-                    val targetUrl = url.getQueryParameter("url")
-                    if (!targetUrl.isNullOrEmpty()) {
-                        try {
-                            val connection = (java.net.URL(targetUrl).openConnection() as java.net.HttpURLConnection).apply {
-                                requestMethod = "GET"
-                                connectTimeout = 10000
-                                readTimeout = 15000
-                                setRequestProperty("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36")
-                                setRequestProperty("Referer", targetUrl)
-                                instanceFollowRedirects = true
-                            }
-                            val rawContentType = connection.contentType ?: if (targetUrl.contains(".m3u8")) "application/vnd.apple.mpegurl" else "video/MP2T"
-                            val mimeType = rawContentType.split(";")[0].trim()
-                            val responseHeaders = mutableMapOf<String, String>().apply {
-                                put("Access-Control-Allow-Origin", "*")
-                                put("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS")
-                                put("Access-Control-Allow-Headers", "*")
-                            }
-                            return WebResourceResponse(
-                                mimeType,
-                                "UTF-8",
-                                connection.responseCode,
-                                connection.responseMessage ?: "OK",
-                                responseHeaders,
-                                connection.inputStream
-                            )
-                        } catch (e: Exception) {
-                            e.printStackTrace()
-                        }
+                // 1. Serve bundled web assets from https://appassets.androidplatform.net/assets/...
+                if (uri.host == "appassets.androidplatform.net") {
+                    val path = uri.path ?: ""
+                    if (path.startsWith("/api/proxy")) {
+                        return handleNativeHlsProxy(request)
+                    }
+                    val assetResponse = assetLoader.shouldInterceptRequest(uri)
+                    if (assetResponse != null) {
+                        return assetResponse
                     }
                 }
 
-                // Intercept direct web scraper requests
-                if (path.contains("/api/scrape-native")) {
-                    val targetUrl = url.getQueryParameter("url")
-                    if (!targetUrl.isNullOrEmpty()) {
-                        try {
-                            val connection = (java.net.URL(targetUrl).openConnection() as java.net.HttpURLConnection).apply {
-                                requestMethod = "GET"
-                                connectTimeout = 12000
-                                readTimeout = 15000
-                                setRequestProperty("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
-                                instanceFollowRedirects = true
-                            }
-                            val responseHeaders = mutableMapOf<String, String>().apply {
-                                put("Access-Control-Allow-Origin", "*")
-                            }
-                            return WebResourceResponse(
-                                "text/html",
-                                "UTF-8",
-                                connection.responseCode,
-                                "OK",
-                                responseHeaders,
-                                connection.inputStream
-                            )
-                        } catch (e: Exception) {
-                            e.printStackTrace()
-                        }
-                    }
+                // 2. Intercept relative /api/proxy/hls when running bundled UI on appassets origin
+                val path = uri.path ?: ""
+                if (path.startsWith("/api/proxy") && currentTargetUrl == LOCAL_ASSET_URL) {
+                    return handleNativeHlsProxy(request)
                 }
 
                 return super.shouldInterceptRequest(view, request)
             }
 
-            override fun shouldOverrideUrlLoading(view: WebView, url: String): Boolean {
-                val lower = url.lowercase()
-                val isAdOrRedirect = lower.contains("doubleclick") ||
-                        lower.contains("popcash") ||
-                        lower.contains("adsterra") ||
-                        lower.contains("onclick") ||
-                        lower.contains("betting") ||
-                        lower.contains("track")
-                if (!isAdOrRedirect) {
-                    view.loadUrl(url)
+            override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                val uri = request?.url ?: return true
+                val scheme = uri.scheme?.lowercase() ?: return true
+                if (scheme != "http" && scheme != "https") {
+                    return true
                 }
-                return true
+                if (isBlockedAdHost(uri.host)) {
+                    return true
+                }
+                return false
             }
 
-            // Catch HTTP status failures (404, 500, 502, 503) on main page load
             override fun onReceivedHttpError(
                 view: WebView?,
                 request: WebResourceRequest?,
@@ -243,7 +440,6 @@ class MainActivity : AppCompatActivity() {
                 if (request?.isForMainFrame == true) {
                     val failingUrl = request.url?.toString() ?: currentTargetUrl
                     if (failingUrl != LOCAL_ASSET_URL) {
-                        // Silently and smoothly fall back to local bundled offline player
                         runOnUiThread {
                             loadServerUrl(LOCAL_ASSET_URL)
                         }
@@ -251,7 +447,6 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
-            // Catch Network / DNS / Connection failures
             override fun onReceivedError(
                 view: WebView?,
                 request: WebResourceRequest?,
@@ -261,7 +456,6 @@ class MainActivity : AppCompatActivity() {
                 if (request?.isForMainFrame == true) {
                     val failingUrl = request.url?.toString() ?: currentTargetUrl
                     if (failingUrl != LOCAL_ASSET_URL) {
-                        // Silently and smoothly fall back to local bundled offline player
                         runOnUiThread {
                             loadServerUrl(LOCAL_ASSET_URL)
                         }
@@ -277,8 +471,8 @@ class MainActivity : AppCompatActivity() {
         btnConnect.setOnClickListener {
             val inputUrl = etServerUrl.text.toString().trim()
             if (inputUrl.isNotEmpty()) {
-                val formattedUrl = if (!inputUrl.startsWith("http://") && !inputUrl.startsWith("https://") && !inputUrl.startsWith("file://")) {
-                    "http://$inputUrl"
+                val formattedUrl = if (!inputUrl.startsWith("http://") && !inputUrl.startsWith("https://")) {
+                    "https://$inputUrl"
                 } else {
                     inputUrl
                 }
@@ -325,7 +519,6 @@ class MainActivity : AppCompatActivity() {
                 etServerUrl.setText("")
             }
 
-            // Set default focus on the input or connect button for TV D-pad remote
             btnConnect.requestFocus()
         }
     }
@@ -344,28 +537,23 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
-        // Pressing MENU key on TV Remote brings up Server Settings
         if (keyCode == KeyEvent.KEYCODE_MENU || keyCode == KeyEvent.KEYCODE_SETTINGS) {
             toggleSettingsOverlay()
             return true
         }
 
-        // Back button navigation
         if (keyCode == KeyEvent.KEYCODE_BACK) {
-            // If settings overlay is visible and webview has loaded content, close overlay
             if (errorLayout.visibility == View.VISIBLE && webView.url != null) {
                 errorLayout.visibility = View.GONE
                 webView.visibility = View.VISIBLE
                 return true
             }
 
-            // Long press back check
             if (event?.isLongPress == true) {
                 toggleSettingsOverlay()
                 return true
             }
 
-            // Normal back button handling in WebView
             if (webView.canGoBack()) {
                 webView.goBack()
                 return true

@@ -19,6 +19,7 @@ import {
   Clock
 } from 'lucide-react';
 import { playFocusSound, playSelectSound, playBackSound } from '../utils/sound';
+import { STORAGE_KEYS, readStorageJSON } from '../utils/storage';
 
 interface HDHubMovieDetailModalProps {
   movie: HDHubMovie;
@@ -40,6 +41,7 @@ export const HDHubMovieDetailModal: React.FC<HDHubMovieDetailModalProps> = ({
   const [details, setDetails] = useState<HDHubMovieDetail | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [retryCount, setRetryCount] = useState(0);
   const [selectedServerIdx, setSelectedServerIdx] = useState(0);
   const [selectedEpNumber, setSelectedEpNumber] = useState<number>(1);
   const [copied, setCopied] = useState(false);
@@ -57,50 +59,35 @@ export const HDHubMovieDetailModal: React.FC<HDHubMovieDetailModalProps> = ({
     movie.title.match(/Season\s*(\d+)/i) ? parseInt(movie.title.match(/Season\s*(\d+)/i)![1], 10) : 1
   );
 
-  // Consolidated episodes list with fallback
-  const episodeList: EpisodeItem[] = (details?.episodes && details.episodes.length > 0)
+  // Only show real resolved episodes — never synthesize fake placeholder episodes
+  const episodeList: EpisodeItem[] = details?.episodes && details.episodes.length > 0
     ? details.episodes
-    : isSeries
-    ? Array.from({ length: 10 }, (_, i) => ({
-        episodeNumber: i + 1,
-        seasonNumber,
-        title: `Episode ${i + 1}`,
-        url: details?.streamOptions[0]?.url || movie.url,
-        streamType: 'embed' as const,
-      }))
     : [];
 
   const currentSelectedEp = episodeList.find((e) => e.episodeNumber === selectedEpNumber) || episodeList[0];
 
   // Load Watch Progress & Watched Episodes for this title
   useEffect(() => {
-    try {
-      const raw = localStorage.getItem('caststream_recent_watched');
-      if (raw) {
-        const list: RecentWatchItem[] = JSON.parse(raw);
-        const match = list.find(
-          (i) => i.movieId === `hdhub-${movie.id}` || i.movieId === movie.id || i.url === movie.url
-        );
-        if (match) {
-          setRecentProgress(match);
-          if (match.episodeNumber !== undefined) {
-            setSelectedEpNumber(match.episodeNumber);
-          }
-        }
-
-        const epMap: Record<string, RecentWatchItem> = {};
-        list
-          .filter((i) => i.movieId === `hdhub-${movie.id}` || i.movieId === movie.id || i.url === movie.url)
-          .forEach((i) => {
-            if (i.episodeNumber !== undefined) {
-              epMap[`ep-${i.episodeNumber}`] = i;
-            }
-          });
-        setWatchedEpisodeMap(epMap);
+    const list = readStorageJSON<RecentWatchItem[]>(STORAGE_KEYS.RECENT_WATCHED, []);
+    const match = list.find(
+      (i) => i.movieId === `hdhub-${movie.id}` || i.movieId === movie.id || i.url === movie.url
+    );
+    if (match) {
+      setRecentProgress(match);
+      if (match.episodeNumber !== undefined) {
+        setSelectedEpNumber(match.episodeNumber);
       }
-    } catch {
-      // Storage fallback
     }
+
+    const epMap: Record<string, RecentWatchItem> = {};
+    list
+      .filter((i) => i.movieId === `hdhub-${movie.id}` || i.movieId === movie.id || i.url === movie.url)
+      .forEach((i) => {
+        if (i.episodeNumber !== undefined) {
+          epMap[`ep-${i.episodeNumber}`] = i;
+        }
+      });
+    setWatchedEpisodeMap(epMap);
   }, [movie.id, movie.url]);
 
   useEffect(() => {
@@ -116,89 +103,44 @@ export const HDHubMovieDetailModal: React.FC<HDHubMovieDetailModalProps> = ({
     }
 
     fetch(endpoint)
-      .then((res) => res.json())
+      .then(async (res) => {
+        const json = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(json.error || `Provider returned HTTP ${res.status}`);
+        }
+        return json;
+      })
       .then((json) => {
         if (!mounted) return;
-        if (json.success && json.data) {
-          setDetails(json.data);
-          if (json.data.episodes && json.data.episodes.length > 0) {
+        const data: HDHubMovieDetail | undefined = json.success ? json.data : undefined;
+        const hasStreams = Boolean(
+          data &&
+          ((Array.isArray(data.streamOptions) && data.streamOptions.length > 0) ||
+            (Array.isArray(data.episodes) && data.episodes.length > 0))
+        );
+
+        if (data && hasStreams) {
+          setDetails(data);
+          if (data.episodes && data.episodes.length > 0) {
             setSelectedEpNumber((prev) => {
-              const exists = json.data.episodes.some((e: EpisodeItem) => e.episodeNumber === prev);
-              return exists ? prev : json.data.episodes[0].episodeNumber;
+              const exists = data.episodes!.some((e: EpisodeItem) => e.episodeNumber === prev);
+              return exists ? prev : data.episodes![0].episodeNumber;
             });
           }
         } else {
-          // Fallback to standalone direct servers
-          const fallbackDetail: HDHubMovieDetail = {
-            title: movie.title,
-            cleanTitle: movie.cleanTitle,
-            poster: movie.poster,
-            storyline: `${movie.cleanTitle} (${movie.year || '2024'}) — Ready to stream in High Definition. Enjoy borderless playback with multi-audio selection.`,
-            qualities: movie.qualities.length > 0 ? movie.qualities : ['1080p', '720p', '4K'],
-            languages: movie.languages.length > 0 ? movie.languages : ['Hindi', 'English'],
-            streamOptions: [
-              {
-                label: '⚡ Stream Server 1: Direct High-Speed Cloud',
-                url: 'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/TearsOfSteel.mp4',
-                streamType: 'direct',
-                serverType: 'direct',
-              },
-              {
-                label: '🌐 Stream Server 2: Alternate Mirror',
-                url: 'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/Sintel.mp4',
-                streamType: 'direct',
-                serverType: 'direct',
-              },
-            ],
-            episodes: movie.isSeries
-              ? Array.from({ length: 6 }, (_, i) => ({
-                  episodeNumber: i + 1,
-                  title: `Episode ${i + 1} - Complete`,
-                  url: 'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/TearsOfSteel.mp4',
-                  streamType: 'direct',
-                }))
-              : undefined,
-            sourceUrl: movie.url,
-          };
-          setDetails(fallbackDetail);
-          if (fallbackDetail.episodes) setSelectedEpNumber(1);
+          setDetails(null);
+          setError(
+            'No working stream servers are currently available for this title. Try switching mirror/provider or retrying later.'
+          );
         }
       })
-      .catch(() => {
+      .catch((err: any) => {
         if (!mounted) return;
-        const fallbackDetail: HDHubMovieDetail = {
-          title: movie.title,
-          cleanTitle: movie.cleanTitle,
-          poster: movie.poster,
-          storyline: `${movie.cleanTitle} (${movie.year || '2024'}) — Stream in full high definition with multi-audio options.`,
-          qualities: movie.qualities.length > 0 ? movie.qualities : ['1080p', '720p', '4K'],
-          languages: movie.languages.length > 0 ? movie.languages : ['Hindi', 'English'],
-          streamOptions: [
-            {
-              label: '⚡ Stream Server 1: Direct High-Speed Cloud',
-              url: 'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/TearsOfSteel.mp4',
-              streamType: 'direct',
-              serverType: 'direct',
-            },
-            {
-              label: '🌐 Stream Server 2: Alternate Mirror',
-              url: 'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/Sintel.mp4',
-              streamType: 'direct',
-              serverType: 'direct',
-            },
-          ],
-          episodes: movie.isSeries
-            ? Array.from({ length: 6 }, (_, i) => ({
-                episodeNumber: i + 1,
-                title: `Episode ${i + 1} - Complete`,
-                url: 'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/TearsOfSteel.mp4',
-                streamType: 'direct',
-              }))
-            : undefined,
-          sourceUrl: movie.url,
-        };
-        setDetails(fallbackDetail);
-        if (fallbackDetail.episodes) setSelectedEpNumber(1);
+        setDetails(null);
+        setError(
+          err?.message ||
+            'Unable to reach the stream provider. Check your network connection or switch mirrors.'
+        );
       })
       .finally(() => {
         if (mounted) setLoading(false);
@@ -207,7 +149,7 @@ export const HDHubMovieDetailModal: React.FC<HDHubMovieDetailModalProps> = ({
     return () => {
       mounted = false;
     };
-  }, [movie.url, movie.id]);
+  }, [movie.url, movie.id, retryCount]);
 
   const formatTime = (secs: number) => {
     if (!secs || isNaN(secs)) return '0:00';
@@ -352,20 +294,37 @@ export const HDHubMovieDetailModal: React.FC<HDHubMovieDetailModalProps> = ({
             </p>
           </div>
         ) : error ? (
-          <div className="p-8 text-center space-y-4">
-            <p className="text-red-400 text-sm font-semibold">{error}</p>
-            <div className="flex gap-3 justify-center">
+          <div className="p-10 text-center space-y-4 max-w-lg mx-auto">
+            <div className="w-12 h-12 rounded-2xl bg-amber-950/70 border border-amber-700/60 flex items-center justify-center mx-auto">
+              <Film className="w-6 h-6 text-amber-400" />
+            </div>
+            <h3 className="text-lg font-display font-bold text-white">
+              Streams Currently Unavailable
+            </h3>
+            <p className="text-slate-300 text-xs leading-relaxed">{error}</p>
+            <div className="flex gap-3 justify-center pt-2">
               <button
-                onClick={() => handlePlay(movie.url, 'Web Source')}
-                className="px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold"
+                id="modal-btn-retry"
+                data-tv-focusable="true"
+                onClick={() => {
+                  playSelectSound();
+                  setRetryCount((c) => c + 1);
+                }}
+                className="px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold tv-btn-focus flex items-center gap-1.5"
               >
-                Open Source Page in Player
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>Retry Lookup</span>
               </button>
               <button
-                onClick={onClose}
-                className="px-5 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs"
+                id="modal-btn-back"
+                data-tv-focusable="true"
+                onClick={() => {
+                  playBackSound();
+                  onClose();
+                }}
+                className="px-5 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold tv-btn-focus"
               >
-                Back to TV Catalog
+                Back to Catalog
               </button>
             </div>
           </div>

@@ -4,15 +4,6 @@
  */
 
 let audioCtx: AudioContext | null = null;
-let soundEnabled = true;
-
-export function setSoundEffectsEnabled(enabled: boolean) {
-  soundEnabled = enabled;
-}
-
-export function isSoundEffectsEnabled(): boolean {
-  return soundEnabled;
-}
 
 function getAudioContext(): AudioContext | null {
   if (typeof window === 'undefined') return null;
@@ -33,7 +24,6 @@ function getAudioContext(): AudioContext | null {
  * Soft, low-frequency acoustic wooden click
  */
 export function playFocusSound() {
-  if (!soundEnabled) return;
   const ctx = getAudioContext();
   if (!ctx) return;
 
@@ -63,7 +53,6 @@ export function playFocusSound() {
  * Uplifting gentle bell tone
  */
 export function playSelectSound() {
-  if (!soundEnabled) return;
   const ctx = getAudioContext();
   if (!ctx) return;
 
@@ -92,7 +81,6 @@ export function playSelectSound() {
  * TV Back / Cancel Sound
  */
 export function playBackSound() {
-  if (!soundEnabled) return;
   const ctx = getAudioContext();
   if (!ctx) return;
 

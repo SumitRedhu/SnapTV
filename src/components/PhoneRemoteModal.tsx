@@ -5,22 +5,25 @@ import { playFocusSound, playSelectSound, playBackSound } from '../utils/sound';
 
 interface PhoneRemoteModalProps {
   pairingCode: string;
+  phoneToken?: string | null;
   onClose: () => void;
   onOpenSimulator: () => void;
 }
 
 export const PhoneRemoteModal: React.FC<PhoneRemoteModalProps> = ({
   pairingCode,
+  phoneToken,
   onClose,
   onOpenSimulator,
 }) => {
   const [qrDataUrl, setQrDataUrl] = useState<string>('');
   const [copied, setCopied] = useState(false);
 
-  // Compute full companion URL
+  // Compute full authenticated companion URL
+  const tokenQuery = phoneToken ? `&token=${encodeURIComponent(phoneToken)}` : '';
   const companionUrl = typeof window !== 'undefined'
-    ? `${window.location.origin}/?pair=${pairingCode}`
-    : `https://app.local/?pair=${pairingCode}`;
+    ? `${window.location.origin}/?pair=${encodeURIComponent(pairingCode)}${tokenQuery}`
+    : `https://app.local/?pair=${encodeURIComponent(pairingCode)}${tokenQuery}`;
 
   useEffect(() => {
     if (companionUrl) {

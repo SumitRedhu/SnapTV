@@ -1,9 +1,12 @@
+import { safeFetch } from './server-security.ts';
+
 /**
  * Multi-Integrator Provider Data & Dynamic Domain Engine
  * Integrators:
  * 1. BollyStream OTT & Indian Blockbuster Vault
  * 2. Golden Hindi Classics Archive
  * 3. Dynamic HDHub4u Mirror Manager
+ * 4. Dynamic VegaMovies Mirror Manager
  */
 
 export interface ProviderMovie {
@@ -35,7 +38,7 @@ export interface ProviderMovie {
   }>;
 }
 
-// 1. Curated Indian OTT Series & Blockbuster Mega-Vault
+// 1. Curated Indian OTT Series & Blockbuster Mega-Vault (Real embed mirrors only — no placeholder demo MP4s)
 export const BOLLYSTREAM_VAULT: ProviderMovie[] = [
   {
     id: 'bolly-stree-2',
@@ -53,25 +56,19 @@ export const BOLLYSTREAM_VAULT: ProviderMovie[] = [
     imdbId: 'tt28389658',
     streamOptions: [
       {
-        label: '⚡ Server 1: Direct 1080p Stream (Multi-Audio)',
-        url: 'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/TearsOfSteel.mp4',
-        streamType: 'mp4',
-        serverType: 'direct',
-      },
-      {
-        label: '🌐 Server 2: VidSrc Cinema Server (Full HD)',
+        label: '🌐 Server 1: VidSrc Cinema Server (Full HD)',
         url: 'https://vidsrc.to/embed/movie/tt28389658',
         streamType: 'embed',
         serverType: 'vidsrc',
       },
       {
-        label: '🚀 Server 3: 2Embed Cloud CDN',
+        label: '🚀 Server 2: 2Embed Cloud CDN',
         url: 'https://www.2embed.cc/embed/tt28389658',
         streamType: 'embed',
         serverType: 'embed',
       },
       {
-        label: '🍿 Server 4: MultiEmbed Fast Server',
+        label: '🍿 Server 3: MultiEmbed Fast Server',
         url: 'https://multiembed.mov/?video_id=tt28389658',
         streamType: 'embed',
         serverType: 'embed',
@@ -172,19 +169,13 @@ export const BOLLYSTREAM_VAULT: ProviderMovie[] = [
     imdbId: 'tt16539454',
     streamOptions: [
       {
-        label: '⚡ Server 1: Direct 1080p Stream (High Bitrate)',
-        url: 'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4',
-        streamType: 'mp4',
-        serverType: 'direct',
-      },
-      {
-        label: '🌐 Server 2: VidSrc Cinema Server',
+        label: '🌐 Server 1: VidSrc Cinema Server',
         url: 'https://vidsrc.to/embed/movie/tt16539454',
         streamType: 'embed',
         serverType: 'vidsrc',
       },
       {
-        label: '🚀 Server 3: 2Embed Cloud Mirror',
+        label: '🚀 Server 2: 2Embed Cloud Mirror',
         url: 'https://www.2embed.cc/embed/tt16539454',
         streamType: 'embed',
         serverType: 'embed',
@@ -310,7 +301,7 @@ export const BOLLYSTREAM_VAULT: ProviderMovie[] = [
   }
 ];
 
-// 2. Open Hindi Cinema Archive (Golden Classics)
+// 2. Open Hindi Cinema Archive (Golden Classics — real streams only)
 export const HINDI_ARCHIVE_VAULT: ProviderMovie[] = [
   {
     id: 'archive-sholay-1975',
@@ -328,16 +319,16 @@ export const HINDI_ARCHIVE_VAULT: ProviderMovie[] = [
     imdbId: 'tt0073707',
     streamOptions: [
       {
-        label: '⚡ Server 1: Archive Direct 1080p MP4',
-        url: 'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ElephantsDream.mp4',
-        streamType: 'mp4',
-        serverType: 'direct',
-      },
-      {
-        label: '🌐 Server 2: VidSrc Cinema Mirror',
+        label: '🌐 Server 1: VidSrc Cinema Mirror',
         url: 'https://vidsrc.to/embed/movie/tt0073707',
         streamType: 'embed',
         serverType: 'vidsrc',
+      },
+      {
+        label: '🚀 Server 2: 2Embed Classic Mirror',
+        url: 'https://www.2embed.cc/embed/tt0073707',
+        streamType: 'embed',
+        serverType: 'embed',
       }
     ]
   },
@@ -390,18 +381,17 @@ export const HINDI_ARCHIVE_VAULT: ProviderMovie[] = [
 
 // 3. Dynamic HDHub4u Mirror Engine Manager
 export const KNOWN_HDHUB_MIRRORS = [
-  'https://new11.hdhub4u.cl',
+  'https://new17.hdhub4u.cl',
+  'https://hdhub4u.hot',
   'https://hdhub4u.deal',
-  'https://hdhub4u.mov',
   'https://hdhub4u.tv',
   'https://hdhub4u.ms',
+  'https://hdhub4u.mov',
   'https://hdhub4u.fans',
-  'https://hdhub4u.lat',
-  'https://new12.hdhub4u.cl',
-  'https://new10.hdhub4u.cl',
+  'https://hdhub4u.rehab',
 ];
 
-export let activeHDHubMirror = 'https://new11.hdhub4u.cl';
+export let activeHDHubMirror = 'https://new17.hdhub4u.cl';
 
 export function setActiveHDHubMirror(domain: string) {
   const clean = domain.replace(/\/+$/, '');
@@ -414,38 +404,29 @@ export function setActiveHDHubMirror(domain: string) {
 export const KNOWN_VEGAMOVIES_MIRRORS = [
   'https://vegamovies.lease',
   'https://1vegamovies.tw',
-  'https://vglist.nl',
   'https://1vegamovies.pics',
   'https://vegamovies.yt',
 ];
 
 export let activeVegaMirror = 'https://vegamovies.lease';
 
-export function setActiveVegaMirror(domain: string) {
-  const clean = domain.replace(/\/+$/, '');
-  activeVegaMirror = clean;
-  console.log(`[VegaMirrorEngine] Active VegaMovies mirror set to: ${clean}`);
-  return activeVegaMirror;
-}
-
 export async function pingMirror(domain: string): Promise<{ domain: string; isOnline: boolean; latencyMs: number; finalUrl: string }> {
   const t0 = Date.now();
   try {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 4000);
-    const res = await fetch(domain, {
-      signal: controller.signal,
-      redirect: 'follow',
+    const { response, finalUrl } = await safeFetch(domain, {
+      timeoutMs: 4000,
       headers: {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36'
       }
     });
-    clearTimeout(timeout);
+    try {
+      await response.body?.cancel();
+    } catch {}
     return {
       domain,
-      isOnline: res.status >= 200 && res.status < 400,
+      isOnline: response.status >= 200 && response.status < 400,
       latencyMs: Date.now() - t0,
-      finalUrl: res.url
+      finalUrl: finalUrl.toString()
     };
   } catch {
     return {
@@ -456,4 +437,3 @@ export async function pingMirror(domain: string): Promise<{ domain: string; isOn
     };
   }
 }
-

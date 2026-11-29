@@ -42,11 +42,30 @@ export const HDHubSearchView: React.FC<HDHubSearchViewProps> = ({ onSelectMovie 
     setHasSearched(true);
 
     try {
+      const fetchJson = async (url: string) => {
+        const res = await fetch(url);
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status}`);
+        }
+        return res.json();
+      };
+
       const [hdhubRes, bollyRes, vegaRes] = await Promise.allSettled([
-        fetch(`/api/hdhub/search?q=${encodeURIComponent(q.trim())}`).then((r) => r.json()),
-        fetch(`/api/bollystream/search?q=${encodeURIComponent(q.trim())}`).then((r) => r.json()),
-        fetch(`/api/vegamovies/search?q=${encodeURIComponent(q.trim())}`).then((r) => r.json()),
+        fetchJson(`/api/hdhub/search?q=${encodeURIComponent(q.trim())}`),
+        fetchJson(`/api/bollystream/search?q=${encodeURIComponent(q.trim())}`),
+        fetchJson(`/api/vegamovies/search?q=${encodeURIComponent(q.trim())}`),
       ]);
+
+      const allFailed =
+        hdhubRes.status === 'rejected' &&
+        bollyRes.status === 'rejected' &&
+        vegaRes.status === 'rejected';
+
+      if (allFailed) {
+        setResults([]);
+        setError('Unable to reach catalog search providers. Check your network connection and try again.');
+        return;
+      }
 
       const combined: HDHubMovie[] = [];
       const seenTitles = new Set<string>();

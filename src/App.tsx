@@ -3,36 +3,22 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef, lazy, Suspense } from 'react';
 import { StreamItem, HDHubMovie, TVTab, RecentWatchItem, ContentProviderId } from './types/tv';
-import {
-  DEFAULT_FEATURED_MOVIES,
-  DEFAULT_BOLLYWOOD_MOVIES,
-  DEFAULT_SOUTH_MOVIES,
-  DEFAULT_HOLLYWOOD_MOVIES,
-  DEFAULT_SERIES_MOVIES,
-} from './data/defaultCatalog';
 import { TVSidebar } from './components/TVSidebar';
 import { HDHubMovieCard } from './components/HDHubMovieCard';
-import { HDHubMovieDetailModal } from './components/HDHubMovieDetailModal';
-import { HDHubSearchView } from './components/HDHubSearchView';
-import { TVPlayer } from './components/TVPlayer';
-import { WebExtractorView } from './components/WebExtractorView';
-import { PhoneRemoteModal } from './components/PhoneRemoteModal';
-import { CompanionMobileRemote } from './components/CompanionMobileRemote';
 import { VirtualTVRemoteHUD } from './components/VirtualTVRemoteHUD';
 import { PWAInstallBanner } from './components/PWAInstallBanner';
-import { ProviderAndMirrorModal } from './components/ProviderAndMirrorModal';
-import { IPTVGuideView } from './components/IPTVGuideView';
+import type { PlayerRemoteCommand } from './components/TVPlayer';
 import { useTVNavigation } from './hooks/useTVNavigation';
-import { playFocusSound, playSelectSound, setSoundEffectsEnabled } from './utils/sound';
+import { playFocusSound, playSelectSound } from './utils/sound';
+import { STORAGE_KEYS, readStorage, readStorageJSON, writeStorage, writeStorageJSON } from './utils/storage';
 import {
   Play,
   Bookmark,
   Tv,
   Sparkles,
   Smartphone,
-  Sliders,
   Trash2,
   Film,
   Flame,
@@ -47,29 +33,63 @@ import {
   RotateCcw,
   X,
   History,
-  Layers,
-  Compass
+  WifiOff,
+  Radio,
 } from 'lucide-react';
 
-const DEFAULT_WATCHLIST_KEY = 'caststream_tv_watchlist';
-const DEFAULT_DOMAIN_KEY = 'caststream_hdhub_domain';
+// Code-split heavy views and modals to keep initial TV boot fast and lean
+const HDHubMovieDetailModal = lazy(() =>
+  import('./components/HDHubMovieDetailModal').then((m) => ({ default: m.HDHubMovieDetailModal }))
+);
+const HDHubSearchView = lazy(() =>
+  import('./components/HDHubSearchView').then((m) => ({ default: m.HDHubSearchView }))
+);
+const TVPlayer = lazy(() =>
+  import('./components/TVPlayer').then((m) => ({ default: m.TVPlayer }))
+);
+const WebExtractorView = lazy(() =>
+  import('./components/WebExtractorView').then((m) => ({ default: m.WebExtractorView }))
+);
+const PhoneRemoteModal = lazy(() =>
+  import('./components/PhoneRemoteModal').then((m) => ({ default: m.PhoneRemoteModal }))
+);
+const CompanionMobileRemote = lazy(() =>
+  import('./components/CompanionMobileRemote').then((m) => ({ default: m.CompanionMobileRemote }))
+);
+const ProviderAndMirrorModal = lazy(() =>
+  import('./components/ProviderAndMirrorModal').then((m) => ({ default: m.ProviderAndMirrorModal }))
+);
+const IPTVGuideView = lazy(() =>
+  import('./components/IPTVGuideView').then((m) => ({ default: m.IPTVGuideView }))
+);
+
+const LazyViewFallback = (
+  <div className="py-24 flex flex-col items-center justify-center gap-3 text-slate-400">
+    <Loader2 className="w-8 h-8 text-indigo-500 animate-spin" />
+    <span className="text-xs font-mono">Loading view...</span>
+  </div>
+);
 
 export default function App() {
   const urlParams = typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
   const companionPairCode = urlParams?.get('pair');
+  const companionPairToken = urlParams?.get('token');
 
   const [isCompanionMode, setIsCompanionMode] = useState<boolean>(!!companionPairCode);
+  const [isOffline, setIsOffline] = useState<boolean>(
+    typeof navigator !== 'undefined' ? !navigator.onLine : false
+  );
   const [activeTab, setActiveTab] = useState<TVTab>('livetv');
   const [moviesSubFilter, setMoviesSubFilter] = useState<'all' | 'bollywood' | 'south' | 'hollywood'>('all');
   const [librarySubTab, setLibrarySubTab] = useState<'recent' | 'watchlist'>('recent');
-  const [hdhubDomain, setHdhubDomain] = useState<string>('https://new11.hdhub4u.cl');
+  const [hdhubDomain, setHdhubDomain] = useState<string>('https://new17.hdhub4u.cl');
 
-  // Movies State
-  const [featuredMovies, setFeaturedMovies] = useState<HDHubMovie[]>(DEFAULT_FEATURED_MOVIES);
-  const [bollywoodMovies, setBollywoodMovies] = useState<HDHubMovie[]>(DEFAULT_BOLLYWOOD_MOVIES);
-  const [hollywoodMovies, setHollywoodMovies] = useState<HDHubMovie[]>(DEFAULT_HOLLYWOOD_MOVIES);
-  const [webSeriesMovies, setWebSeriesMovies] = useState<HDHubMovie[]>(DEFAULT_SERIES_MOVIES);
-  const [southMovies, setSouthMovies] = useState<HDHubMovie[]>(DEFAULT_SOUTH_MOVIES);
+  // Movies State — initialized empty until live provider returns real entries
+  const [featuredMovies, setFeaturedMovies] = useState<HDHubMovie[]>([]);
+  const [bollywoodMovies, setBollywoodMovies] = useState<HDHubMovie[]>([]);
+  const [hollywoodMovies, setHollywoodMovies] = useState<HDHubMovie[]>([]);
+  const [webSeriesMovies, setWebSeriesMovies] = useState<HDHubMovie[]>([]);
+  const [southMovies, setSouthMovies] = useState<HDHubMovie[]>([]);
 
   // Series Pagination & Filter State
   const [seriesPage, setSeriesPage] = useState<number>(1);
@@ -84,39 +104,41 @@ export default function App() {
   const [selectedMovie, setSelectedMovie] = useState<HDHubMovie | null>(null);
   const [watchlist, setWatchlist] = useState<StreamItem[]>([]);
   const [activeStream, setActiveStream] = useState<StreamItem | null>(null);
+  const [remotePlayerCommand, setRemotePlayerCommand] = useState<PlayerRemoteCommand | null>(null);
   const [recentWatched, setRecentWatched] = useState<RecentWatchItem[]>([]);
   const [recentFilter, setRecentFilter] = useState<'all' | 'in_progress' | 'completed'>('all');
 
+  // Track browser online/offline state
+  useEffect(() => {
+    const onOnline = () => setIsOffline(false);
+    const onOffline = () => setIsOffline(true);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    return () => {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+    };
+  }, []);
+
   // Load Recent Watch Progress
   const loadRecentWatched = useCallback(() => {
-    try {
-      const raw = localStorage.getItem('caststream_recent_watched');
-      if (raw) {
-        setRecentWatched(JSON.parse(raw));
-      } else {
-        setRecentWatched([]);
-      }
-    } catch {
-      // Storage fallback
-    }
+    setRecentWatched(readStorageJSON<RecentWatchItem[]>(STORAGE_KEYS.RECENT_WATCHED, []));
   }, []);
 
   const removeRecentWatched = (id: string, e?: React.MouseEvent) => {
     if (e) e.stopPropagation();
-    try {
-      const raw = localStorage.getItem('caststream_recent_watched');
-      const list: RecentWatchItem[] = raw ? JSON.parse(raw) : [];
-      const updated = list.filter((i) => i.id !== id);
-      setRecentWatched(updated);
-      localStorage.setItem('caststream_recent_watched', JSON.stringify(updated));
-    } catch {}
+    const list = readStorageJSON<RecentWatchItem[]>(STORAGE_KEYS.RECENT_WATCHED, []);
+    const updated = list.filter((i) => i.id !== id);
+    setRecentWatched(updated);
+    writeStorageJSON(STORAGE_KEYS.RECENT_WATCHED, updated);
   };
 
   const clearAllRecentWatched = () => {
     try {
+      localStorage.removeItem(STORAGE_KEYS.RECENT_WATCHED);
       localStorage.removeItem('caststream_recent_watched');
-      setRecentWatched([]);
     } catch {}
+    setRecentWatched([]);
   };
 
   const formatDuration = (secs: number) => {
@@ -135,7 +157,7 @@ export default function App() {
       id: item.id,
       movieId: item.movieId,
       title: item.isSeries && item.episodeTitle ? `${item.cleanTitle} - ${item.episodeTitle}` : item.cleanTitle,
-      description: `Resuming playback from ${formatDuration(item.currentTime)}`,
+      description: item.currentTime > 0 ? `Resuming playback from ${formatDuration(item.currentTime)}` : 'Recently opened stream',
       streamUrl: item.streamUrl,
       sourceUrl: item.url,
       format: item.isSeries ? item.episodeTitle || 'Episode' : 'Movie',
@@ -152,12 +174,12 @@ export default function App() {
     setActiveStream(streamItem);
   };
 
-  // Phone Pairing
+  // Phone Pairing (session tokens kept strictly in memory, never localStorage)
   const [pairingCode, setPairingCode] = useState<string | null>(null);
+  const [tvToken, setTvToken] = useState<string | null>(null);
+  const [phoneToken, setPhoneToken] = useState<string | null>(null);
   const [isPhoneModalOpen, setIsPhoneModalOpen] = useState(false);
   const [isVirtualRemoteOpen, setIsVirtualRemoteOpen] = useState(false);
-  const [showDomainSettings, setShowDomainSettings] = useState(false);
-  const [tempDomainInput, setTempDomainInput] = useState('');
 
   // TV Navigation integration
   const { moveFocus, setFocusedId } = useTVNavigation({
@@ -175,26 +197,19 @@ export default function App() {
     },
   });
 
-  // Load Custom Domain, Watchlist & Recent History
+  // Load Custom Domain, Watchlist & Recent History (migrates legacy caststream_* keys)
   useEffect(() => {
-    try {
-      const savedDomain = localStorage.getItem(DEFAULT_DOMAIN_KEY);
-      if (savedDomain) {
-        setHdhubDomain(savedDomain);
-        setTempDomainInput(savedDomain);
+    const savedDomain = readStorage(STORAGE_KEYS.HDHUB_DOMAIN);
+    if (savedDomain) {
+      if (/^https:\/\/new1[0-2]\.hdhub4u\.cl$/i.test(savedDomain.trim())) {
+        writeStorage(STORAGE_KEYS.HDHUB_DOMAIN, 'https://new17.hdhub4u.cl');
+        setHdhubDomain('https://new17.hdhub4u.cl');
       } else {
-        setTempDomainInput('https://new11.hdhub4u.cl');
+        setHdhubDomain(savedDomain);
       }
-
-      const savedWatchlist = localStorage.getItem(DEFAULT_WATCHLIST_KEY);
-      if (savedWatchlist) {
-        setWatchlist(JSON.parse(savedWatchlist));
-      }
-
-      loadRecentWatched();
-    } catch {
-      // Ignore storage errors
     }
+    setWatchlist(readStorageJSON<StreamItem[]>(STORAGE_KEYS.WATCHLIST, []));
+    loadRecentWatched();
   }, [loadRecentWatched]);
 
   const [activeProvider, setActiveProvider] = useState<ContentProviderId>('hdhub4u');
@@ -205,76 +220,119 @@ export default function App() {
     setIsLoadingCatalog(true);
     setCatalogError(null);
 
+    const fetchJson = async (url: string) => {
+      const res = await fetch(url);
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}`);
+      }
+      return res.json();
+    };
+
     try {
       if (provider === 'bollystream') {
-        const res = await fetch('/api/bollystream/catalog');
-        const data = await res.json();
-        if (data.success && data.movies) {
+        const data = await fetchJson('/api/bollystream/catalog');
+        if (data.success && Array.isArray(data.movies) && data.movies.length > 0) {
           const all: HDHubMovie[] = data.movies;
           setFeaturedMovies(all);
-          setBollywoodMovies(all.filter((m: any) => m.category.includes('Bollywood')));
-          setWebSeriesMovies(all.filter((m: any) => m.isSeries));
-          setSouthMovies(all.filter((m: any) => m.category.includes('South')));
+          setBollywoodMovies(all.filter((m) => m.category.includes('Bollywood')));
+          setWebSeriesMovies(all.filter((m) => m.isSeries));
+          setSouthMovies(all.filter((m) => m.category.includes('South')));
           setHollywoodMovies([]);
+        } else {
+          setFeaturedMovies([]);
+          setBollywoodMovies([]);
+          setWebSeriesMovies([]);
+          setSouthMovies([]);
+          setHollywoodMovies([]);
+          setCatalogError('BollyStream catalog is currently empty or unavailable.');
         }
       } else if (provider === 'vegamovies') {
         const [resLatest, resSeries, resAction, resSouth] = await Promise.allSettled([
-          fetch('/api/vegamovies/catalog?category=latest').then(r => r.json()),
-          fetch('/api/vegamovies/catalog?category=webseries').then(r => r.json()),
-          fetch('/api/vegamovies/catalog?category=action').then(r => r.json()),
-          fetch('/api/vegamovies/catalog?category=south').then(r => r.json()),
+          fetchJson('/api/vegamovies/catalog?category=latest'),
+          fetchJson('/api/vegamovies/catalog?category=webseries'),
+          fetchJson('/api/vegamovies/catalog?category=action'),
+          fetchJson('/api/vegamovies/catalog?category=south'),
         ]);
 
-        const latestMovies = resLatest.status === 'fulfilled' && resLatest.value?.movies ? resLatest.value.movies : [];
-        const seriesMovies = resSeries.status === 'fulfilled' && resSeries.value?.movies ? resSeries.value.movies : [];
-        const actionMovies = resAction.status === 'fulfilled' && resAction.value?.movies ? resAction.value.movies : [];
-        const southMoviesList = resSouth.status === 'fulfilled' && resSouth.value?.movies ? resSouth.value.movies : [];
+        const latestMovies: HDHubMovie[] =
+          resLatest.status === 'fulfilled' && Array.isArray(resLatest.value?.movies) ? resLatest.value.movies : [];
+        const seriesMovies: HDHubMovie[] =
+          resSeries.status === 'fulfilled' && Array.isArray(resSeries.value?.movies) ? resSeries.value.movies : [];
+        const actionMovies: HDHubMovie[] =
+          resAction.status === 'fulfilled' && Array.isArray(resAction.value?.movies) ? resAction.value.movies : [];
+        const southMoviesList: HDHubMovie[] =
+          resSouth.status === 'fulfilled' && Array.isArray(resSouth.value?.movies) ? resSouth.value.movies : [];
 
+        const totalFound = latestMovies.length + seriesMovies.length + actionMovies.length + southMoviesList.length;
         setFeaturedMovies(latestMovies.length > 0 ? latestMovies : actionMovies);
-        setBollywoodMovies(latestMovies.filter((m: any) => !m.isSeries));
-        setWebSeriesMovies(seriesMovies.length > 0 ? seriesMovies : latestMovies.filter((m: any) => m.isSeries));
+        setBollywoodMovies(latestMovies.filter((m) => !m.isSeries));
+        setWebSeriesMovies(seriesMovies.length > 0 ? seriesMovies : latestMovies.filter((m) => m.isSeries));
         setHollywoodMovies(actionMovies);
-        setSouthMovies(southMoviesList.length > 0 ? southMoviesList : latestMovies.slice(0, 10));
+        setSouthMovies(southMoviesList);
+
+        if (totalFound === 0) {
+          setCatalogError('VegaMovies mirrors are currently unreachable. Try switching providers or retrying.');
+        }
       } else if (provider === 'archive') {
-        const res = await fetch('/api/archive/catalog');
-        const data = await res.json();
-        if (data.success && data.movies) {
+        const data = await fetchJson('/api/archive/catalog');
+        if (data.success && Array.isArray(data.movies) && data.movies.length > 0) {
           const all: HDHubMovie[] = data.movies;
           setFeaturedMovies(all);
           setBollywoodMovies(all);
           setWebSeriesMovies([]);
           setSouthMovies([]);
           setHollywoodMovies([]);
+        } else {
+          setFeaturedMovies([]);
+          setBollywoodMovies([]);
+          setWebSeriesMovies([]);
+          setSouthMovies([]);
+          setHollywoodMovies([]);
+          setCatalogError('Golden Classics archive catalog is currently unavailable.');
         }
       } else {
         // HDHub4u Ultra with mirror failover
         const [resLatest, resBollywood, resHollywood, resSeries, resSouth] = await Promise.allSettled([
-          fetch(`/api/hdhub/catalog?category=latest&domain=${encodeURIComponent(domainToUse)}`).then(r => r.json()),
-          fetch(`/api/hdhub/catalog?category=bollywood&domain=${encodeURIComponent(domainToUse)}`).then(r => r.json()),
-          fetch(`/api/hdhub/catalog?category=hollywood&domain=${encodeURIComponent(domainToUse)}`).then(r => r.json()),
-          fetch(`/api/hdhub/catalog?category=webseries&domain=${encodeURIComponent(domainToUse)}`).then(r => r.json()),
-          fetch(`/api/hdhub/catalog?category=south&domain=${encodeURIComponent(domainToUse)}`).then(r => r.json()),
+          fetchJson(`/api/hdhub/catalog?category=latest&domain=${encodeURIComponent(domainToUse)}`),
+          fetchJson(`/api/hdhub/catalog?category=bollywood&domain=${encodeURIComponent(domainToUse)}`),
+          fetchJson(`/api/hdhub/catalog?category=hollywood&domain=${encodeURIComponent(domainToUse)}`),
+          fetchJson(`/api/hdhub/catalog?category=webseries&domain=${encodeURIComponent(domainToUse)}`),
+          fetchJson(`/api/hdhub/catalog?category=south&domain=${encodeURIComponent(domainToUse)}`),
         ]);
 
-        if (resLatest.status === 'fulfilled' && resLatest.value?.movies?.length > 0) {
-          setFeaturedMovies(resLatest.value.movies);
-        }
-        if (resBollywood.status === 'fulfilled' && resBollywood.value?.movies?.length > 0) {
-          setBollywoodMovies(resBollywood.value.movies);
-        }
-        if (resHollywood.status === 'fulfilled' && resHollywood.value?.movies?.length > 0) {
-          setHollywoodMovies(resHollywood.value.movies);
-        }
-        if (resSeries.status === 'fulfilled' && resSeries.value?.movies?.length > 0) {
-          setWebSeriesMovies(resSeries.value.movies);
-        }
-        if (resSouth.status === 'fulfilled' && resSouth.value?.movies?.length > 0) {
-          setSouthMovies(resSouth.value.movies);
+        const latestList: HDHubMovie[] =
+          resLatest.status === 'fulfilled' && Array.isArray(resLatest.value?.movies) ? resLatest.value.movies : [];
+        const bollyList: HDHubMovie[] =
+          resBollywood.status === 'fulfilled' && Array.isArray(resBollywood.value?.movies) ? resBollywood.value.movies : [];
+        const hollyList: HDHubMovie[] =
+          resHollywood.status === 'fulfilled' && Array.isArray(resHollywood.value?.movies) ? resHollywood.value.movies : [];
+        const seriesList: HDHubMovie[] =
+          resSeries.status === 'fulfilled' && Array.isArray(resSeries.value?.movies) ? resSeries.value.movies : [];
+        const southList: HDHubMovie[] =
+          resSouth.status === 'fulfilled' && Array.isArray(resSouth.value?.movies) ? resSouth.value.movies : [];
+
+        setFeaturedMovies(latestList);
+        setBollywoodMovies(bollyList);
+        setHollywoodMovies(hollyList);
+        setWebSeriesMovies(seriesList);
+        setSouthMovies(southList);
+
+        const totalFound = latestList.length + bollyList.length + hollyList.length + seriesList.length + southList.length;
+        if (totalFound === 0) {
+          setCatalogError(
+            'Unable to load movie catalog from the active mirror. Check your connection, auto-detect a faster mirror, or switch to another provider.'
+          );
         }
       }
     } catch {
-      // Running standalone / serverless mode: retain rich curated catalogs without showing errors
-      setCatalogError(null);
+      setFeaturedMovies([]);
+      setBollywoodMovies([]);
+      setHollywoodMovies([]);
+      setWebSeriesMovies([]);
+      setSouthMovies([]);
+      setCatalogError(
+        'Movie catalog is unavailable while offline or when the provider cannot be reached. Check your connection or switch to Live TV.'
+      );
     } finally {
       setIsLoadingCatalog(false);
       setSeriesPage(1);
@@ -295,11 +353,12 @@ export default function App() {
       }
 
       const res = await fetch(endpoint);
+      if (!res.ok) return;
       const data = await res.json();
       if (data.success && Array.isArray(data.movies) && data.movies.length > 0) {
         setWebSeriesMovies((prev) => {
           const seen = new Set(prev.map((m) => m.id));
-          const newItems = data.movies.filter((m: any) => !seen.has(m.id));
+          const newItems = data.movies.filter((m: HDHubMovie) => !seen.has(m.id));
           return [...prev, ...newItems];
         });
         setSeriesPage(nextPage);
@@ -315,7 +374,7 @@ export default function App() {
     loadCatalogs();
   }, [loadCatalogs]);
 
-  // Safe Initialize TV Remote Pairing Session with graceful retry
+  // Initialize authenticated TV Remote Pairing Session with graceful retry
   useEffect(() => {
     if (isCompanionMode) return;
     let isCancelled = false;
@@ -326,13 +385,15 @@ export default function App() {
         const cType = res.headers.get('content-type') || '';
         if (res.ok && cType.includes('application/json')) {
           const data = await res.json();
-          if (!isCancelled && data?.success && data.code) {
+          if (!isCancelled && data?.success && data.code && data.tvToken) {
             setPairingCode(data.code);
+            setTvToken(data.tvToken);
+            setPhoneToken(data.phoneToken || null);
             return;
           }
         }
       } catch {
-        // Dev server or background process starting
+        // Server starting or offline
       }
       if (!isCancelled) {
         setTimeout(initSession, 3000);
@@ -346,32 +407,8 @@ export default function App() {
     };
   }, [isCompanionMode]);
 
-  // Polling for Phone Remote Commands with content-type verification
-  useEffect(() => {
-    if (!pairingCode || isCompanionMode) return;
-
-    const interval = setInterval(async () => {
-      try {
-        const res = await fetch(`/api/remote/session/${pairingCode}?role=tv`);
-        const cType = res.headers.get('content-type') || '';
-        if (res.ok && cType.includes('application/json')) {
-          const data = await res.json();
-          if (data.actions && data.actions.length > 0) {
-            for (const act of data.actions) {
-              handleRemoteAction(act);
-            }
-          }
-        }
-      } catch {
-        // Poll error
-      }
-    }, 1200);
-
-    return () => clearInterval(interval);
-  }, [pairingCode, isCompanionMode, activeStream]);
-
-  // Remote Action Dispatcher
-  const handleRemoteAction = (actionItem: { action: string; payload?: any }) => {
+  // Remote Action Dispatcher (kept fresh via ref for polling interval)
+  const handleRemoteAction = useCallback((actionItem: { action: string; payload?: any }) => {
     const { action, payload } = actionItem;
 
     if (action === 'play_stream' && payload) {
@@ -390,6 +427,14 @@ export default function App() {
       setActiveStream(stream);
       setIsPhoneModalOpen(false);
       setSelectedMovie(null);
+    } else if (action === 'playback' && payload?.type) {
+      const cmdType = payload.type;
+      if (cmdType === 'toggle_play' || cmdType === 'rewind' || cmdType === 'forward' || cmdType === 'mute') {
+        setRemotePlayerCommand({
+          id: `${Date.now()}-${Math.random().toString(36).slice(2)}`,
+          type: cmdType,
+        });
+      }
     } else if (action === 'dpad') {
       const key = payload?.key;
       if (key === 'ArrowUp') moveFocus('up');
@@ -403,7 +448,8 @@ export default function App() {
         if (activeStream) setActiveStream(null);
         else if (selectedMovie) setSelectedMovie(null);
         else if (isPhoneModalOpen) setIsPhoneModalOpen(false);
-        else setActiveTab('home');
+        else if (isProviderModalOpen) setIsProviderModalOpen(false);
+        else setActiveTab('livetv');
       }
     } else if (action === 'tab') {
       if (payload?.tab) {
@@ -412,21 +458,45 @@ export default function App() {
         setSelectedMovie(null);
       }
     }
-  };
+  }, [moveFocus, activeStream, selectedMovie, isPhoneModalOpen, isProviderModalOpen]);
+
+  const handleRemoteActionRef = useRef(handleRemoteAction);
+  handleRemoteActionRef.current = handleRemoteAction;
+
+  // Polling for Phone Remote Commands with TV Bearer token authentication
+  useEffect(() => {
+    if (!pairingCode || !tvToken || isCompanionMode) return;
+
+    const interval = setInterval(async () => {
+      try {
+        const res = await fetch(`/api/remote/session/${encodeURIComponent(pairingCode)}?role=tv`, {
+          headers: { Authorization: `Bearer ${tvToken}` },
+        });
+        const cType = res.headers.get('content-type') || '';
+        if (res.ok && cType.includes('application/json')) {
+          const data = await res.json();
+          if (data.actions && data.actions.length > 0) {
+            for (const act of data.actions) {
+              handleRemoteActionRef.current(act);
+            }
+          }
+        }
+      } catch {
+        // Ignore transient poll error
+      }
+    }, 1200);
+
+    return () => clearInterval(interval);
+  }, [pairingCode, tvToken, isCompanionMode]);
 
   const toggleWatchlist = (item: StreamItem) => {
     playSelectSound();
     setWatchlist((prev) => {
       const exists = prev.some((i) => i.id === item.id || i.streamUrl === item.streamUrl);
-      let updated: StreamItem[];
-      if (exists) {
-        updated = prev.filter((i) => i.id !== item.id && i.streamUrl !== item.streamUrl);
-      } else {
-        updated = [item, ...prev];
-      }
-      try {
-        localStorage.setItem(DEFAULT_WATCHLIST_KEY, JSON.stringify(updated));
-      } catch {}
+      const updated = exists
+        ? prev.filter((i) => i.id !== item.id && i.streamUrl !== item.streamUrl)
+        : [item, ...prev];
+      writeStorageJSON(STORAGE_KEYS.WATCHLIST, updated);
       return updated;
     });
   };
@@ -435,25 +505,17 @@ export default function App() {
     return watchlist.some((i) => i.id === id || i.sourceUrl === url);
   };
 
-  const handleSaveDomain = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!tempDomainInput.trim()) return;
-    const clean = tempDomainInput.trim().replace(/\/+$/, '');
-    setHdhubDomain(clean);
-    try {
-      localStorage.setItem(DEFAULT_DOMAIN_KEY, clean);
-    } catch {}
-    setShowDomainSettings(false);
-    loadCatalogs(clean);
-  };
-
-  // If user opens direct companion link on phone
-  if (isCompanionMode && companionPairCode) {
+  // If user opens direct companion link on phone or launches in-window simulator
+  const activeCompanionCode = companionPairCode || pairingCode;
+  if (isCompanionMode && activeCompanionCode) {
     return (
-      <CompanionMobileRemote
-        pairingCode={companionPairCode}
-        onExitCompanion={() => setIsCompanionMode(false)}
-      />
+      <Suspense fallback={LazyViewFallback}>
+        <CompanionMobileRemote
+          pairingCode={activeCompanionCode}
+          initialToken={companionPairToken || phoneToken}
+          onExitCompanion={() => setIsCompanionMode(false)}
+        />
+      </Suspense>
     );
   }
 
@@ -496,6 +558,16 @@ export default function App() {
         {/* PWA Android TV Install Banner (Top banner across content viewport) */}
         <PWAInstallBanner />
 
+        {/* Offline Notice Banner */}
+        {isOffline && (
+          <div className="bg-amber-950/90 border-b border-amber-700/60 px-6 lg:px-12 py-2 flex items-center justify-between text-xs text-amber-200">
+            <div className="flex items-center gap-2">
+              <WifiOff className="w-4 h-4 text-amber-400 shrink-0" />
+              <span>You are currently offline. Live catalogs and remote streaming require an active network connection.</span>
+            </div>
+          </div>
+        )}
+
         {/* Source Provider & Mirror Health Indicator Bar */}
         <div className="bg-slate-950/90 border-b border-slate-900 px-6 lg:px-12 py-2 flex items-center justify-between text-[11px] text-slate-400">
           <div className="flex items-center gap-2.5 flex-wrap">
@@ -506,6 +578,8 @@ export default function App() {
                   ? 'HDHub4u Ultra'
                   : activeProvider === 'bollystream'
                   ? 'BollyStream OTT Vault'
+                  : activeProvider === 'vegamovies'
+                  ? 'VegaMovies Vault'
                   : 'Golden Hindi Classics'}
               </span>
             </div>
@@ -528,10 +602,17 @@ export default function App() {
               </span>
             )}
 
+            {activeProvider === 'vegamovies' && (
+              <span className="text-emerald-300 flex items-center gap-1 font-semibold text-[10px] bg-emerald-500/10 border border-emerald-500/20 px-2 py-0.5 rounded-full">
+                <Sparkles className="w-3 h-3" />
+                VegaMovies Multi-Mirror Engine
+              </span>
+            )}
+
             {activeProvider === 'archive' && (
               <span className="text-cyan-300 flex items-center gap-1 font-semibold text-[10px] bg-cyan-500/10 border border-cyan-500/20 px-2 py-0.5 rounded-full">
                 <Film className="w-3 h-3" />
-                Internet Archive 1080p Master
+                Internet Archive Classics
               </span>
             )}
           </div>
@@ -817,13 +898,15 @@ export default function App() {
                           </div>
                         </div>
 
-                        {/* Bottom Progress Bar right on poster */}
-                        <div className="absolute bottom-0 left-0 right-0 h-1.5 bg-slate-800">
-                          <div
-                            className="h-full bg-gradient-to-r from-amber-400 to-indigo-500"
-                            style={{ width: `${item.progressPercent}%` }}
-                          />
-                        </div>
+                        {/* Bottom Progress Bar right on poster (only when real duration or completed) */}
+                        {(item.completed || item.duration > 0) && (
+                          <div className="absolute bottom-0 left-0 right-0 h-1.5 bg-slate-800">
+                            <div
+                              className="h-full bg-gradient-to-r from-amber-400 to-indigo-500"
+                              style={{ width: `${item.progressPercent}%` }}
+                            />
+                          </div>
+                        )}
                       </div>
 
                       {/* Card Meta */}
@@ -840,8 +923,14 @@ export default function App() {
                         </div>
 
                         <div className="mt-2 flex items-center justify-between text-[10px] font-mono text-slate-400">
-                          <span>{item.completed ? 'Finished' : `${item.progressPercent}%`}</span>
-                          <span>{formatDuration(item.currentTime)}</span>
+                          <span>
+                            {item.completed
+                              ? 'Finished'
+                              : item.duration > 0
+                              ? `${item.progressPercent}%`
+                              : 'Opened'}
+                          </span>
+                          <span>{item.currentTime > 0 ? formatDuration(item.currentTime) : 'Web'}</span>
                         </div>
                       </div>
                     </div>
@@ -856,7 +945,7 @@ export default function App() {
                 <div className="flex items-center gap-2">
                   <Flame className="w-5 h-5 text-amber-500" />
                   <h2 className="text-xl font-display font-bold text-white tracking-tight">
-                    Latest Releases on HDHub4u
+                    Latest Releases
                   </h2>
                 </div>
                 <span className="text-xs text-slate-400">Newly Uploaded Dual Audio & Hindi Cinema</span>
@@ -865,6 +954,50 @@ export default function App() {
               {isLoadingCatalog && featuredMovies.length === 0 ? (
                 <div className="py-12 flex justify-center">
                   <Loader2 className="w-8 h-8 text-indigo-500 animate-spin" />
+                </div>
+              ) : catalogError && featuredMovies.length === 0 ? (
+                <div className="p-8 rounded-2xl bg-slate-900/70 border border-slate-800 max-w-xl mx-auto text-center space-y-4">
+                  <AlertCircle className="w-10 h-10 text-amber-400 mx-auto" />
+                  <h3 className="text-base font-bold text-white">Catalog Temporarily Unavailable</h3>
+                  <p className="text-xs text-slate-300 leading-relaxed">{catalogError}</p>
+                  <div className="flex flex-wrap gap-2.5 justify-center pt-1">
+                    <button
+                      id="catalog-err-retry"
+                      data-tv-focusable="true"
+                      onClick={() => {
+                        playSelectSound();
+                        loadCatalogs();
+                      }}
+                      className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold tv-btn-focus flex items-center gap-1.5"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      <span>Retry</span>
+                    </button>
+                    <button
+                      id="catalog-err-provider"
+                      data-tv-focusable="true"
+                      onClick={() => {
+                        playSelectSound();
+                        setIsProviderModalOpen(true);
+                      }}
+                      className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold tv-btn-focus flex items-center gap-1.5"
+                    >
+                      <Settings className="w-3.5 h-3.5 text-amber-400" />
+                      <span>Switch Provider / Mirror</span>
+                    </button>
+                    <button
+                      id="catalog-err-livetv"
+                      data-tv-focusable="true"
+                      onClick={() => {
+                        playSelectSound();
+                        setActiveTab('livetv');
+                      }}
+                      className="px-4 py-2 rounded-xl bg-emerald-950/80 hover:bg-emerald-900 border border-emerald-700/60 text-emerald-200 text-xs font-semibold tv-btn-focus flex items-center gap-1.5"
+                    >
+                      <Radio className="w-3.5 h-3.5 text-emerald-400" />
+                      <span>Watch Live TV</span>
+                    </button>
+                  </div>
                 </div>
               ) : (
                 <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-4">
@@ -1010,11 +1143,13 @@ export default function App() {
 
         {/* TAB 1B: LIVE TV (IPTV-ORG DIRECTORY) */}
         {activeTab === 'livetv' && (
-          <IPTVGuideView
-            onPlayChannel={(stream) => {
-              setActiveStream(stream);
-            }}
-          />
+          <Suspense fallback={LazyViewFallback}>
+            <IPTVGuideView
+              onPlayChannel={(stream) => {
+                setActiveStream(stream);
+              }}
+            />
+          </Suspense>
         )}
 
         {/* TAB 2: BOLLYWOOD */}
@@ -1230,7 +1365,9 @@ export default function App() {
 
         {/* TAB 5: SEARCH */}
         {activeTab === 'search' && (
-          <HDHubSearchView onSelectMovie={(m) => setSelectedMovie(m)} />
+          <Suspense fallback={LazyViewFallback}>
+            <HDHubSearchView onSelectMovie={(m) => setSelectedMovie(m)} />
+          </Suspense>
         )}
 
         {/* HUB 4: UNIFIED LIBRARY & WATCH HISTORY */}
@@ -1401,12 +1538,14 @@ export default function App() {
                               </div>
                             </div>
 
-                            <div className="absolute bottom-0 left-0 right-0 h-1 bg-slate-800">
-                              <div
-                                className="h-full bg-amber-500"
-                                style={{ width: `${item.progressPercent}%` }}
-                              />
-                            </div>
+                            {(item.completed || item.duration > 0) && (
+                              <div className="absolute bottom-0 left-0 right-0 h-1 bg-slate-800">
+                                <div
+                                  className="h-full bg-amber-500"
+                                  style={{ width: `${item.progressPercent}%` }}
+                                />
+                              </div>
+                            )}
                           </div>
 
                           <div className="p-2.5 flex-1 flex flex-col justify-between">
@@ -1422,8 +1561,14 @@ export default function App() {
                             </div>
 
                             <div className="mt-1.5 flex items-center justify-between text-[9px] font-mono text-slate-400">
-                              <span>{item.completed ? 'Finished' : `${item.progressPercent}%`}</span>
-                              <span>{formatDuration(item.currentTime)}</span>
+                              <span>
+                                {item.completed
+                                  ? 'Finished'
+                                  : item.duration > 0
+                                  ? `${item.progressPercent}%`
+                                  : 'Opened'}
+                              </span>
+                              <span>{item.currentTime > 0 ? formatDuration(item.currentTime) : 'Web'}</span>
                             </div>
                           </div>
                         </div>
@@ -1442,7 +1587,10 @@ export default function App() {
                       onClick={() => {
                         playSelectSound();
                         setWatchlist([]);
-                        localStorage.removeItem(DEFAULT_WATCHLIST_KEY);
+                        try {
+                          localStorage.removeItem(STORAGE_KEYS.WATCHLIST);
+                          localStorage.removeItem('caststream_tv_watchlist');
+                        } catch {}
                       }}
                       className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-red-950/40 border border-red-800/60 text-red-300 text-xs hover:bg-red-900/60 transition tv-btn-focus"
                     >
@@ -1502,10 +1650,12 @@ export default function App() {
 
         {/* TAB 7: WEB EXTRACTOR */}
         {activeTab === 'extractor' && (
-          <WebExtractorView
-            onPlayStream={(item) => setActiveStream(item)}
-            onAddToWatchlist={toggleWatchlist}
-          />
+          <Suspense fallback={LazyViewFallback}>
+            <WebExtractorView
+              onPlayStream={(item) => setActiveStream(item)}
+              onAddToWatchlist={toggleWatchlist}
+            />
+          </Suspense>
         )}
 
         {/* TAB 8: PHONE REMOTE */}
@@ -1532,21 +1682,23 @@ export default function App() {
               <div>
                 <span className="text-xs text-slate-400 block mb-1">Current TV Code</span>
                 <span className="font-mono text-4xl font-black text-white tracking-widest bg-slate-950 px-6 py-2 rounded-2xl border border-slate-800 inline-block">
-                  {pairingCode || '----'}
+                  {pairingCode || '------'}
                 </span>
               </div>
 
               <div className="flex flex-wrap gap-3 justify-center">
                 <button
                   onClick={() => setIsPhoneModalOpen(true)}
-                  className="px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-semibold text-xs shadow-lg transition"
+                  disabled={!pairingCode}
+                  className="px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white font-semibold text-xs shadow-lg transition"
                 >
                   Show QR Code to Scan
                 </button>
 
                 <button
                   onClick={() => setIsCompanionMode(true)}
-                  className="px-5 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold text-xs border border-slate-700 transition"
+                  disabled={!pairingCode}
+                  className="px-5 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-200 font-semibold text-xs border border-slate-700 transition"
                 >
                   Test Phone Remote Simulator
                 </button>
@@ -1559,70 +1711,83 @@ export default function App() {
 
       {/* Movie Details Modal (HDHub4u Stream Resolver) */}
       {selectedMovie && (
-        <HDHubMovieDetailModal
-          movie={selectedMovie}
-          onClose={() => setSelectedMovie(null)}
-          onPlayStream={(stream) => {
-            setActiveStream(stream);
-            setSelectedMovie(null);
-          }}
-          onToggleWatchlist={toggleWatchlist}
-          isBookmarked={isBookmarked(`hdhub-${selectedMovie.id}`, selectedMovie.url)}
-        />
+        <Suspense fallback={null}>
+          <HDHubMovieDetailModal
+            movie={selectedMovie}
+            onClose={() => setSelectedMovie(null)}
+            onPlayStream={(stream) => {
+              setActiveStream(stream);
+              setSelectedMovie(null);
+            }}
+            onToggleWatchlist={toggleWatchlist}
+            isBookmarked={isBookmarked(`hdhub-${selectedMovie.id}`, selectedMovie.url)}
+          />
+        </Suspense>
       )}
 
       {/* Fullscreen 10-Foot TV Media Player Overlay */}
       {activeStream && (
-        <TVPlayer
-          stream={activeStream}
-          initialTime={activeStream.startTime}
-          onClose={() => {
-            setActiveStream(null);
-            loadRecentWatched();
-          }}
-          onProgress={() => loadRecentWatched()}
-          onUpdateStatus={(status) => {
-            if (pairingCode) {
-              fetch(`/api/remote/session/${pairingCode}/status`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ nowPlaying: status }),
-              }).catch(() => {});
-            }
-          }}
-        />
+        <Suspense fallback={null}>
+          <TVPlayer
+            stream={activeStream}
+            initialTime={activeStream.startTime}
+            remoteCommand={remotePlayerCommand}
+            onClose={() => {
+              setActiveStream(null);
+              loadRecentWatched();
+            }}
+            onProgress={() => loadRecentWatched()}
+            onUpdateStatus={(status) => {
+              if (pairingCode && tvToken) {
+                fetch(`/api/remote/session/${encodeURIComponent(pairingCode)}/status`, {
+                  method: 'POST',
+                  headers: {
+                    'Content-Type': 'application/json',
+                    Authorization: `Bearer ${tvToken}`,
+                  },
+                  body: JSON.stringify({ nowPlaying: status }),
+                }).catch(() => {});
+              }
+            }}
+          />
+        </Suspense>
       )}
 
       {/* Phone Remote Pairing Modal */}
       {isPhoneModalOpen && pairingCode && (
-        <PhoneRemoteModal
-          pairingCode={pairingCode}
-          onClose={() => setIsPhoneModalOpen(false)}
-          onOpenSimulator={() => {
-            setIsPhoneModalOpen(false);
-            setIsCompanionMode(true);
-          }}
-        />
+        <Suspense fallback={null}>
+          <PhoneRemoteModal
+            pairingCode={pairingCode}
+            phoneToken={phoneToken}
+            onClose={() => setIsPhoneModalOpen(false)}
+            onOpenSimulator={() => {
+              setIsPhoneModalOpen(false);
+              setIsCompanionMode(true);
+            }}
+          />
+        </Suspense>
       )}
 
       {/* Dynamic Integrators & Mirror Self-Healing Modal */}
-      <ProviderAndMirrorModal
-        isOpen={isProviderModalOpen}
-        onClose={() => setIsProviderModalOpen(false)}
-        activeProvider={activeProvider}
-        onSelectProvider={(prov) => {
-          setActiveProvider(prov);
-          loadCatalogs(hdhubDomain, prov);
-        }}
-        currentDomain={hdhubDomain}
-        onDomainChange={(domain) => {
-          setHdhubDomain(domain);
-          try {
-            localStorage.setItem(DEFAULT_DOMAIN_KEY, domain);
-          } catch {}
-          loadCatalogs(domain, activeProvider);
-        }}
-      />
+      {isProviderModalOpen && (
+        <Suspense fallback={null}>
+          <ProviderAndMirrorModal
+            isOpen={isProviderModalOpen}
+            onClose={() => setIsProviderModalOpen(false)}
+            activeProvider={activeProvider}
+            onSelectProvider={(prov) => {
+              setActiveProvider(prov);
+              loadCatalogs(hdhubDomain, prov);
+            }}
+            currentDomain={hdhubDomain}
+            onDomainChange={(domain) => {
+              setHdhubDomain(domain);
+              writeStorage(STORAGE_KEYS.HDHUB_DOMAIN, domain);
+              loadCatalogs(domain, activeProvider);
+            }}
+          />
+        </Suspense>
+      )}
 
       {/* On-Screen Virtual Remote HUD */}
       <VirtualTVRemoteHUD

@@ -162,7 +162,6 @@ export const WebExtractorView: React.FC<WebExtractorViewProps> = ({
             data-tv-focusable="true"
             type="submit"
             disabled={isLoading || !inputUrl.trim()}
-            onClick={() => handleExtract()}
             className="flex items-center justify-center gap-2 px-6 py-3.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white font-semibold text-sm shadow-lg shadow-indigo-600/30 transition tv-btn-focus shrink-0"
           >
             {isLoading ? (

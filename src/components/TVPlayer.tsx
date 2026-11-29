@@ -24,6 +24,39 @@ import {
   Check
 } from 'lucide-react';
 import { playFocusSound, playSelectSound, playBackSound } from '../utils/sound';
+import { VERIFIED_FALLBACK_CHANNELS } from '../data/verifiedChannels';
+import { STORAGE_KEYS, readStorageJSON, writeStorageJSON } from '../utils/storage';
+
+const ALLOWED_EMBED_HOSTS = [
+  'playdrive.vip',
+  'hdstream4u.com',
+  'vidsrc.to',
+  'vidsrc.me',
+  'vidsrc.xyz',
+  'vidsrc.cc',
+  '2embed.cc',
+  'multiembed.mov',
+  'autoembed.co',
+  'smashystream.com',
+  'youtube.com',
+  'youtube-nocookie.com',
+];
+
+function isAllowedEmbedUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    return ALLOWED_EMBED_HOSTS.some((allowed) => host === allowed || host.endsWith(`.${allowed}`));
+  } catch {
+    return false;
+  }
+}
+
+export interface PlayerRemoteCommand {
+  id: string;
+  type: 'toggle_play' | 'rewind' | 'forward' | 'mute';
+}
 
 interface TVPlayerProps {
   stream: StreamItem;
@@ -31,9 +64,17 @@ interface TVPlayerProps {
   onUpdateStatus?: (status: { title: string; url: string; isPlaying: boolean }) => void;
   onProgress?: (progress: { currentTime: number; duration: number }) => void;
   initialTime?: number;
+  remoteCommand?: PlayerRemoteCommand | null;
 }
 
-export const TVPlayer: React.FC<TVPlayerProps> = ({ stream, onClose, onUpdateStatus, onProgress, initialTime }) => {
+export const TVPlayer: React.FC<TVPlayerProps> = ({
+  stream,
+  onClose,
+  onUpdateStatus,
+  onProgress,
+  initialTime,
+  remoteCommand,
+}) => {
   const videoRef = useRef<HTMLVideoElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const hlsRef = useRef<Hls | null>(null);
@@ -87,68 +128,52 @@ export const TVPlayer: React.FC<TVPlayerProps> = ({ stream, onClose, onUpdateSta
 
   // Watch Progress & Episode Tracking Persistence
   const saveWatchProgress = useCallback((time: number, totalDur: number, forceCompleted = false) => {
-    try {
-      const raw = localStorage.getItem('caststream_recent_watched');
-      const list: RecentWatchItem[] = raw ? JSON.parse(raw) : [];
-      const dur = totalDur > 0 ? totalDur : 3600;
-      const progress = Math.min(100, Math.max(0, Math.round((time / dur) * 100)));
-      const isCompleted = forceCompleted || progress >= 90;
+    const list = readStorageJSON<RecentWatchItem[]>(STORAGE_KEYS.RECENT_WATCHED, []);
+    const hasKnownDuration = totalDur > 0 && Number.isFinite(totalDur);
+    const dur = hasKnownDuration ? totalDur : 0;
+    const progress = forceCompleted
+      ? 100
+      : hasKnownDuration
+      ? Math.min(100, Math.max(0, Math.round((time / dur) * 100)))
+      : 0;
+    const isCompleted = forceCompleted || (hasKnownDuration && progress >= 90);
 
-      const watchId = stream.episodeNumber !== undefined
-        ? `${stream.movieId || stream.id}-s${stream.seasonNumber || 1}-e${stream.episodeNumber}`
-        : (stream.movieId || stream.id);
+    const watchId = stream.episodeNumber !== undefined
+      ? `${stream.movieId || stream.id}-s${stream.seasonNumber || 1}-e${stream.episodeNumber}`
+      : (stream.movieId || stream.id);
 
-      const newItem: RecentWatchItem = {
-        id: watchId,
-        movieId: stream.movieId || stream.id,
-        title: stream.title,
-        cleanTitle: stream.title,
-        poster: stream.thumbnail,
-        url: stream.sourceUrl,
-        streamUrl: currentStreamUrl,
-        streamType: currentStreamType,
-        currentTime: Math.floor(time),
-        duration: Math.floor(dur),
-        progressPercent: progress,
-        lastWatchedAt: new Date().toISOString(),
-        isSeries: stream.episodeNumber !== undefined,
-        seasonNumber: stream.seasonNumber,
-        episodeNumber: stream.episodeNumber,
-        episodeTitle: stream.episodeTitle || (stream.episodeNumber ? `Episode ${stream.episodeNumber}` : undefined),
-        completed: isCompleted,
-      };
+    const existing = list.find((item) => item.id === watchId);
+    const newItem: RecentWatchItem = {
+      id: watchId,
+      movieId: stream.movieId || stream.id,
+      title: stream.title,
+      cleanTitle: stream.title,
+      poster: stream.thumbnail,
+      url: stream.sourceUrl,
+      streamUrl: currentStreamUrl,
+      streamType: currentStreamType,
+      currentTime: hasKnownDuration ? Math.floor(time) : (existing?.currentTime || 0),
+      duration: hasKnownDuration ? Math.floor(dur) : (existing?.duration || 0),
+      progressPercent: forceCompleted ? 100 : (hasKnownDuration ? progress : (existing?.progressPercent || 0)),
+      lastWatchedAt: new Date().toISOString(),
+      isSeries: stream.episodeNumber !== undefined,
+      seasonNumber: stream.seasonNumber,
+      episodeNumber: stream.episodeNumber,
+      episodeTitle: stream.episodeTitle || (stream.episodeNumber ? `Episode ${stream.episodeNumber}` : undefined),
+      completed: isCompleted || Boolean(existing?.completed),
+    };
 
-      const filtered = list.filter(item => item.id !== watchId);
-      const updated = [newItem, ...filtered].slice(0, 40);
-      localStorage.setItem('caststream_recent_watched', JSON.stringify(updated));
-      if (forceCompleted) setIsMarkedWatched(true);
-    } catch {
-      // Storage fallback
-    }
+    const filtered = list.filter((item) => item.id !== watchId);
+    const updated = [newItem, ...filtered].slice(0, 40);
+    writeStorageJSON(STORAGE_KEYS.RECENT_WATCHED, updated);
+    if (forceCompleted) setIsMarkedWatched(true);
   }, [stream, currentStreamUrl, currentStreamType]);
 
-  // Track progress periodically for embed mode
+  // Record embed session in history once without fabricating watch progress or auto-completing
   useEffect(() => {
-    if (!isEmbed) return;
-    let secondsWatched = initialTime || stream.startTime || 0;
-    const interval = setInterval(() => {
-      secondsWatched += 5;
-      saveWatchProgress(secondsWatched, 3600);
-    }, 5000);
-    return () => clearInterval(interval);
-  }, [isEmbed, saveWatchProgress, initialTime, stream.startTime]);
-
-  // Suppress unwanted popup tabs/windows triggered by 3P embed scripts
-  useEffect(() => {
-    const origOpen = window.open;
-    window.open = function() {
-      return null;
-    };
-    return () => {
-      window.open = origOpen;
-    };
-  }, []);
-
+    if (!isEmbed || !isAllowedEmbedUrl(currentStreamUrl)) return;
+    saveWatchProgress(0, 0, false);
+  }, [isEmbed, currentStreamUrl, saveWatchProgress]);
 
   // Wake and reset OSD hide timer
   const resetHideTimer = useCallback(() => {
@@ -161,7 +186,7 @@ export const TVPlayer: React.FC<TVPlayerProps> = ({ stream, onClose, onUpdateSta
     }, isEmbed ? 6000 : 4000);
   }, [isPlaying, isEmbed]);
 
-  // Audio Boost with Web Audio GainNode
+  // Audio Boost with Web Audio GainNode (always resumed on interaction & closed on unmount)
   const setupAudioGain = useCallback((videoEl: HTMLVideoElement) => {
     try {
       if (!audioContextRef.current) {
@@ -177,14 +202,35 @@ export const TVPlayer: React.FC<TVPlayerProps> = ({ stream, onClose, onUpdateSta
           gainNodeRef.current = gain;
         }
       }
+      if (audioContextRef.current && audioContextRef.current.state === 'suspended') {
+        audioContextRef.current.resume().catch(() => {});
+      }
     } catch {
       // Audio element might already be connected
     }
   }, []);
 
+  // Ensure AudioContext is cleanly closed on unmount to prevent resource leaks on TV WebViews
+  useEffect(() => {
+    return () => {
+      if (hideTimerRef.current) {
+        clearTimeout(hideTimerRef.current);
+      }
+      if (audioContextRef.current) {
+        audioContextRef.current.close().catch(() => {});
+        audioContextRef.current = null;
+        gainNodeRef.current = null;
+        audioSourceRef.current = null;
+      }
+    };
+  }, []);
+
   // Update gain node when audioBoost changes
   useEffect(() => {
     if (gainNodeRef.current && audioContextRef.current) {
+      if (audioContextRef.current.state === 'suspended') {
+        audioContextRef.current.resume().catch(() => {});
+      }
       const gainMultiplier = Math.pow(10, audioBoost / 20);
       gainNodeRef.current.gain.setValueAtTime(gainMultiplier, audioContextRef.current.currentTime);
     }
@@ -401,6 +447,29 @@ export const TVPlayer: React.FC<TVPlayerProps> = ({ stream, onClose, onUpdateSta
     resetHideTimer();
   };
 
+  // Handle remote playback commands dispatched from companion phone remote
+  const lastRemoteCmdIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!remoteCommand || remoteCommand.id === lastRemoteCmdIdRef.current) return;
+    lastRemoteCmdIdRef.current = remoteCommand.id;
+    if (isEmbed) return;
+
+    switch (remoteCommand.type) {
+      case 'toggle_play':
+        togglePlay();
+        break;
+      case 'rewind':
+        seekRelative(-10);
+        break;
+      case 'forward':
+        seekRelative(10);
+        break;
+      case 'mute':
+        toggleMute();
+        break;
+    }
+  }, [remoteCommand, isEmbed]);
+
   const toggleFullscreen = () => {
     playSelectSound();
     if (!document.fullscreenElement) {
@@ -539,22 +608,36 @@ export const TVPlayer: React.FC<TVPlayerProps> = ({ stream, onClose, onUpdateSta
               }
             }
           }}
-          onPlay={() => setIsPlaying(true)}
+          onPlay={() => {
+            setIsPlaying(true);
+            if (audioContextRef.current && audioContextRef.current.state === 'suspended') {
+              audioContextRef.current.resume().catch(() => {});
+            }
+          }}
           onPause={() => setIsPlaying(false)}
           onError={() => setErrorMessage('Unable to play direct HLS stream. Click a Server button above to switch to PlayDrive Embed or VidSrc mirror.')}
           style={getAspectStyle()}
           className="transition-all duration-300 pointer-events-auto"
         />
-      ) : (
-        /* Fullscreen TV Embed Player (Unsandboxed for full compatibility with VidSrc, 2Embed, PlayDrive) */
+      ) : isAllowedEmbedUrl(currentStreamUrl) ? (
+        /* Fullscreen TV Embed Player — validated against trusted HTTPS embed host allowlist */
         <iframe
           key={currentStreamUrl}
           src={currentStreamUrl}
           title={stream.title}
+          referrerPolicy="no-referrer"
           className="w-full h-full border-0 absolute inset-0 z-10 bg-black"
-          allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; fullscreen; web-share"
+          allow="autoplay; encrypted-media; picture-in-picture; fullscreen"
           allowFullScreen
         />
+      ) : (
+        <div className="z-20 max-w-md mx-auto p-6 rounded-2xl bg-slate-900/95 border border-amber-500/60 text-center space-y-3">
+          <Tv className="w-8 h-8 text-amber-400 mx-auto" />
+          <h3 className="text-base font-bold text-white">Untrusted Embed Source Blocked</h3>
+          <p className="text-xs text-slate-300 leading-relaxed">
+            This stream points to an unverified external embed host. Choose another verified server above or return to the catalog.
+          </p>
+        </div>
       )}
 
       {/* Playback Error Overlay with Instant 1-Click Server Fallback */}
@@ -592,33 +675,26 @@ export const TVPlayer: React.FC<TVPlayerProps> = ({ stream, onClose, onUpdateSta
           {isLive && (
             <div className="mb-4 pt-2 border-t border-slate-800/80">
               <span className="text-[11px] font-mono uppercase tracking-wider text-emerald-400 block mb-2">
-                Switch to Guaranteed Active Live Channels:
+                Switch to Verified Active Live Channels:
               </span>
               <div className="flex flex-wrap gap-2 justify-center">
-                <button
-                  data-tv-focusable="true"
-                  onClick={() => switchServer('/api/proxy/hls?url=' + encodeURIComponent('https://wiselp.wiseplayout.com/9X_Jalwa/master.m3u8'), '9X Jalwa HD (Live Music)', 'hls')}
-                  className="px-3 py-1.5 rounded-xl bg-emerald-950/80 hover:bg-emerald-900 border border-emerald-600/70 text-emerald-200 text-xs font-semibold tv-btn-focus flex items-center gap-1.5 shadow-md"
-                >
-                  <Radio className="w-3.5 h-3.5 text-emerald-400 animate-pulse" />
-                  <span>9X Jalwa HD (Music)</span>
-                </button>
-                <button
-                  data-tv-focusable="true"
-                  onClick={() => switchServer('/api/proxy/hls?url=' + encodeURIComponent('https://feeds.intoday.in/aajtak/api/aajtakhd/master.m3u8'), 'Aaj Tak HD (Live News)', 'hls')}
-                  className="px-3 py-1.5 rounded-xl bg-emerald-950/80 hover:bg-emerald-900 border border-emerald-600/70 text-emerald-200 text-xs font-semibold tv-btn-focus flex items-center gap-1.5 shadow-md"
-                >
-                  <Radio className="w-3.5 h-3.5 text-emerald-400 animate-pulse" />
-                  <span>Aaj Tak HD (News)</span>
-                </button>
-                <button
-                  data-tv-focusable="true"
-                  onClick={() => switchServer('/api/proxy/hls?url=' + encodeURIComponent('https://ntv1.akamaized.net/hls/live/2014075/NASA-NTV1-HLS/master.m3u8'), 'NASA TV Live (ISS)', 'hls')}
-                  className="px-3 py-1.5 rounded-xl bg-emerald-950/80 hover:bg-emerald-900 border border-emerald-600/70 text-emerald-200 text-xs font-semibold tv-btn-focus flex items-center gap-1.5 shadow-md"
-                >
-                  <Radio className="w-3.5 h-3.5 text-emerald-400 animate-pulse" />
-                  <span>NASA TV (Space)</span>
-                </button>
+                {VERIFIED_FALLBACK_CHANNELS.slice(0, 3).map((ch) => (
+                  <button
+                    key={ch.id}
+                    data-tv-focusable="true"
+                    onClick={() =>
+                      switchServer(
+                        '/api/proxy/hls?url=' + encodeURIComponent(ch.streamUrl),
+                        `${ch.name} (${ch.group})`,
+                        'hls'
+                      )
+                    }
+                    className="px-3 py-1.5 rounded-xl bg-emerald-950/80 hover:bg-emerald-900 border border-emerald-600/70 text-emerald-200 text-xs font-semibold tv-btn-focus flex items-center gap-1.5 shadow-md"
+                  >
+                    <Radio className="w-3.5 h-3.5 text-emerald-400 animate-pulse" />
+                    <span>{ch.name}</span>
+                  </button>
+                ))}
               </div>
             </div>
           )}
